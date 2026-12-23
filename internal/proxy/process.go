@@ -1,8 +1,8 @@
 package proxy
 
 import (
-	"encoding/json"
 	"fmt"
+	stdhtml "html"
 	"net/url"
 	"regexp"
 	"strings"
@@ -15,7 +15,7 @@ import (
 
 const proxyBaseURL = "/proxy"
 
-var styleCloseRegex = regexp.MustCompile(`(?i)</style>`)
+var styleCloseRegex = regexp.MustCompile(`(?i)</style\b`)
 
 // processHTML strips unwanted tags, injects CSS, rewrites links, and embeds the toolbar.
 // programMode is intended for AI agent callers (LLM-driven content fetching, summarization,
@@ -35,23 +35,30 @@ func (h *Handler) processHTML(rawHTML string, targetURL string, cssTexts []strin
 		return "", err
 	}
 
-	stripTags(doc)
+	if !programMode && strings.HasPrefix(targetURL, wikiOrigin+"/wiki/") {
+		// スクリプト除去後にも折り畳まれた本文を読めるようにする。
+		doc.Find("html.client-js:has(body.skin-minerva)").RemoveClass("client-js").AddClass("client-nojs")
+	}
+	stripTags(doc, programMode)
 	if programMode {
 		stripStructuralTags(doc)
 		stripPresentationalAttrs(doc)
 		removeComments(doc)
 	} else {
-		injectCSS(doc, cssTexts)
+		h.injectCSS(doc, cssTexts)
 		rewriteLinks(doc, targetURL)
-		injectToolbar(doc, targetURL)
+		h.injectToolbar(doc, targetURL)
 		modifiers.ModifyDocument(doc, targetURL)
 	}
 
 	return doc.Html()
 }
 
-func stripTags(doc *goquery.Document) {
-	doc.Find("script, noscript, iframe, img, svg, video, style, link[rel='stylesheet']").Remove()
+func stripTags(doc *goquery.Document, programMode bool) {
+	doc.Find("script, noscript, iframe, img, svg, video, style, link[rel=stylesheet]").Remove()
+	if !programMode {
+		doc.Find("audio, source, track, object, embed, link, base, meta[http-equiv]").Remove()
+	}
 }
 
 // stripStructuralTags removes non-content layout elements (navigation menus,
@@ -100,16 +107,17 @@ func removeComments(doc *goquery.Document) {
 	}
 }
 
-func injectCSS(doc *goquery.Document, cssTexts []string) {
+func (h *Handler) injectCSS(doc *goquery.Document, cssTexts []string) {
+	head := doc.Find("head")
 	for _, cssText := range cssTexts {
 		if cssText == "" {
 			continue
 		}
 		// XSS対策: CSS内の </style> をエスケープ
 		safe := styleCloseRegex.ReplaceAllString(cssText, `/* style closed */`)
-		doc.Find("head").AppendHtml(`<style data-proxy-style="original">` + "\n" + safe + "\n</style>")
+		head.AppendHtml(`<style data-proxy-style="original">` + "\n" + safe + "\n</style>")
 	}
-	doc.Find("head").AppendHtml(`<link rel="stylesheet" id="proxy-reader-style" href="/proxy/assets/reader.css">`)
+	head.AppendHtml(`<link rel="stylesheet" id="proxy-reader-style" href="` + h.assetURL("reader.css") + `" media="print">`)
 }
 
 func rewriteLinks(doc *goquery.Document, targetURL string) {
@@ -150,13 +158,8 @@ func resolveHref(href string, base *url.URL) string {
 	}
 }
 
-func injectToolbar(doc *goquery.Document, targetURL string) {
+func (h *Handler) injectToolbar(doc *goquery.Document, targetURL string) {
 	doc.Find("body").PrependHtml(`<div id="proxy-toolbar-container"></div>`)
 
-	jsURL, err := json.Marshal(targetURL)
-	if err != nil {
-		jsURL = []byte(`""`)
-	}
-	doc.Find("body").AppendHtml(fmt.Sprintf(`<script>window.__PROXY_TARGET_URL__ = %s;</script>`, jsURL))
-	doc.Find("body").AppendHtml(`<script src="/proxy/assets/toolbar.js"></script>`)
+	doc.Find("body").AppendHtml(`<script src="` + h.assetURL("toolbar.js") + `" data-target="` + stdhtml.EscapeString(targetURL) + `"></script>`)
 }

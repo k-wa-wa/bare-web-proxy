@@ -59,7 +59,7 @@ func buildAssetMap() map[string]assetEntry {
 }
 
 func (h *Handler) HandleRoot(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/favicon.ico" {
+	if r.URL.Path == "/favicon.ico" || r.URL.Path == "/sw.js" {
 		h.HandleAssets(w, r)
 		return
 	}
@@ -67,7 +67,23 @@ func (h *Handler) HandleRoot(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	entry := h.assetMap["index.html"]
+	serveAsset(w, r, h.assetMap["index.html"], false)
+}
+
+func (h *Handler) assetURL(name string) string {
+	return "/proxy/assets/" + name + "?v=" + h.assetMap[name].etag
+}
+
+func serveAsset(w http.ResponseWriter, r *http.Request, entry assetEntry, versioned bool) {
+	w.Header().Set("Cache-Control", "no-cache")
+	if versioned {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	w.Header().Set("ETag", `"`+entry.etag+`"`)
+	if r.Header.Get("If-None-Match") == `"`+entry.etag+`"` {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.Header().Set("Content-Type", entry.contentType)
 	w.Write(entry.content)
 }
@@ -80,13 +96,5 @@ func (h *Handler) HandleAssets(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("ETag", `"`+entry.etag+`"`)
-	if r.Header.Get("If-None-Match") == `"`+entry.etag+`"` {
-		w.WriteHeader(http.StatusNotModified)
-		return
-	}
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Content-Type", entry.contentType)
-	w.WriteHeader(http.StatusOK)
-	w.Write(entry.content)
+	serveAsset(w, r, entry, (filename == "toolbar.js" || filename == "reader.css") && r.URL.RawQuery == "v="+entry.etag)
 }

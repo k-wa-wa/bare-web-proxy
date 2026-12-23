@@ -4,7 +4,7 @@ const HAMBURGER_SVG = `<svg width="14" height="10" viewBox="0 0 14 10" fill="cur
 const READER_KEY = 'proxy-reader-mode';
 const ISSUE_URL_BASE = 'https://github.com/k-wa-wa/bare-web-proxy/issues/new';
 
-const targetURL = (window as Window & { __PROXY_TARGET_URL__?: string }).__PROXY_TARGET_URL__ ?? '';
+const targetURL = document.currentScript?.getAttribute('data-target') ?? '';
 
 function buildIssueURL(): string {
     let domain = '';
@@ -28,7 +28,7 @@ function createToolbar(shadow: ShadowRoot): HTMLDivElement {
     toolbar.innerHTML = `
         <div class="left-section">
             <a href="/" target="_self" class="brand" title="ホームへ戻る">🐻 proxy</a>
-            <div class="url-info" id="url-text" title="${targetURL}">${targetURL}</div>
+            <div class="url-info" id="url-text"></div>
         </div>
         <div class="right-section">
             <button class="btn" id="btn-style" title="リーダーモード (CSS無効化)">📖</button>
@@ -36,7 +36,7 @@ function createToolbar(shadow: ShadowRoot): HTMLDivElement {
             <div class="menu-container">
                 <button class="btn" id="btn-menu" title="メニュー">${HAMBURGER_SVG}</button>
                 <div class="menu-dropdown" id="menu-dropdown">
-                    <a href="${targetURL}" target="_blank" rel="noopener noreferrer" class="menu-item">
+                    <a id="source-link" target="_blank" rel="noopener noreferrer" class="menu-item">
                         <span class="menu-icon">🔗</span>ソースを別タブで開く
                     </a>
                     <a href="${buildIssueURL()}" target="_blank" rel="noopener noreferrer" class="menu-item">
@@ -46,6 +46,9 @@ function createToolbar(shadow: ShadowRoot): HTMLDivElement {
             </div>
         </div>
     `;
+    const label = toolbar.querySelector<HTMLDivElement>('#url-text')!;
+    label.title = label.textContent = targetURL;
+    toolbar.querySelector<HTMLAnchorElement>('#source-link')!.href = targetURL;
     shadow.appendChild(toolbar);
     return toolbar;
 }
@@ -69,6 +72,8 @@ function setupReaderMode(shadow: ShadowRoot): void {
 
     const apply = (): void => {
         const origStyles = document.querySelectorAll<HTMLStyleElement>('style[data-proxy-style="original"]');
+        const reader = document.getElementById('proxy-reader-style') as HTMLLinkElement;
+        reader.media = isReader ? 'all' : 'print';
         document.body.classList.toggle('proxy-reader-mode', isReader);
         origStyles.forEach(s => { s.disabled = isReader; });
         btnStyle.classList.toggle('active', isReader);

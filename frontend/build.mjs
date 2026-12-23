@@ -51,5 +51,11 @@ await Promise.all([
             minifyJS: true,
         })
     ).then(html => writeFile(`${outDir}/index.html`, html)),
+    esbuild.build({
+        entryPoints: ['src/sw.js'],
+        define: { SHELL_PATHS: JSON.stringify(['/', ...staticAssets.map(name => '/proxy/assets/' + name)]) },
+        minify: true,
+        outfile: `${outDir}/sw.js`,
+    }),
     ...staticAssets.map(name => copyFile(`src/${name}`, `${outDir}/${name}`)),
 ]);
