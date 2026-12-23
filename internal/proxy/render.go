@@ -79,16 +79,16 @@ func responseHeaders(headers network.Headers) http.Header {
 
 // 主フレームの文書ごとに応答と読み込み状態をまとめる。
 type documentLoad struct {
-	frame        cdp.FrameID
-	loader       cdp.LoaderID
-	request      network.RequestID
-	response     *network.Response
-	err          error
-	loadDeadline time.Time
-	loaded       bool
+	loader            cdp.LoaderID
+	request           network.RequestID
+	response          *network.Response
+	err               error
+	loadDeadline      time.Time
+	loaded            bool
+	stoppedAfterAbort bool
 }
 
-// DOMContentLoaded は必須とし、非同期リソースの完了はその後最大2秒待つ。
+// 通常は DOMContentLoaded の後、非同期リソースの完了を最大2秒待つ。
 func (d documentLoad) ready() bool {
 	if d.err != nil {
 		return true
@@ -96,7 +96,7 @@ func (d documentLoad) ready() bool {
 	if d.response == nil {
 		return false
 	}
-	if d.response.Status >= 400 {
+	if d.response.Status >= 400 || d.stoppedAfterAbort {
 		return true
 	}
 	return !d.loadDeadline.IsZero() && (d.loaded || !time.Now().Before(d.loadDeadline))
@@ -130,7 +130,20 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	var ids []cdp.StyleSheetID
 	var transferred int64
 	var sensitive bool
+	var mainFrame cdp.FrameID
 	var current documentLoad
+	var pending *documentLoad
+	var aborted bool
+	// 確定待ちの間も、表示中の文書に対するイベントは元の文書に反映する。
+	documentFor := func(id network.RequestID) *documentLoad {
+		if pending != nil && pending.request == id {
+			return pending
+		}
+		if current.request == id && id != "" {
+			return &current
+		}
+		return nil
+	}
 	var cancelCapture context.CancelFunc
 	changed := make(chan struct{}, 1)
 	notify := func() {
@@ -152,38 +165,63 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		case *css.EventStyleSheetRemoved:
 			ids = slices.DeleteFunc(ids, func(id cdp.StyleSheetID) bool { return id == e.StyleSheetID })
 		case *network.EventRequestWillBeSent:
-			if e.Type != network.ResourceTypeDocument || current.frame != "" && current.frame != e.FrameID {
+			if e.Type != network.ResourceTypeDocument {
 				return
 			}
-			if e.RequestID != current.request || e.LoaderID != current.loader {
+			if mainFrame == "" {
+				mainFrame = e.FrameID
+			}
+			if e.FrameID != mainFrame {
+				return
+			}
+			if pending == nil || pending.request != e.RequestID || pending.loader != e.LoaderID {
 				if current.request != "" {
-					// JS で遷移した場合、元の URL には別文書の結果を保存しない。
 					sensitive = true
 					if cancelCapture != nil {
 						cancelCapture()
 					}
 				}
-				current = documentLoad{frame: e.FrameID, loader: e.LoaderID, request: e.RequestID}
+				pending = &documentLoad{loader: e.LoaderID, request: e.RequestID}
+				aborted = false
 				notify()
 			}
 			if e.RedirectResponse != nil && !samePage(targetURL, e.Request.URL) {
 				sensitive = true
 			}
 		case *network.EventResponseReceived:
-			if e.Type == network.ResourceTypeDocument && e.RequestID == current.request && e.LoaderID == current.loader {
-				current.response = e.Response
-				if current.response == nil || current.response.Status == 0 {
-					current.err = fmt.Errorf("missing document response")
+			doc := documentFor(e.RequestID)
+			if e.Type == network.ResourceTypeDocument && doc != nil && e.LoaderID == doc.loader {
+				doc.response = e.Response
+				if doc.response == nil || doc.response.Status == 0 {
+					doc.err = fmt.Errorf("missing document response")
 				}
 				notify()
 			}
 		case *network.EventLoadingFailed:
-			if e.RequestID == current.request {
-				current.err = fmt.Errorf("document load failed: %s", e.ErrorText)
+			if doc := documentFor(e.RequestID); doc != nil {
+				if doc == pending && current.request != "" && e.Canceled && e.ErrorText == "net::ERR_ABORTED" {
+					// 直後に別の遷移が始まることがあるため、ここでは本文を確定しない。
+					aborted = true
+				} else {
+					doc.err = fmt.Errorf("document load failed: %s", e.ErrorText)
+				}
+				notify()
+			}
+		case *page.EventFrameNavigated:
+			if e.Frame.ID == mainFrame && pending != nil && e.Frame.LoaderID == pending.loader {
+				current = *pending
+				pending = nil
+				notify()
+			}
+		case *page.EventFrameStoppedLoading:
+			if e.FrameID == mainFrame && pending != nil && aborted {
+				// アプリ起動や添付ファイルの取得では元の DOMContentLoaded が来ないことがある。
+				pending = nil
+				current.stoppedAfterAbort = true
 				notify()
 			}
 		case *page.EventLifecycleEvent:
-			if current.loader == "" || e.LoaderID != current.loader || e.FrameID != current.frame {
+			if current.loader == "" || e.LoaderID != current.loader || e.FrameID != mainFrame {
 				return
 			}
 			switch e.Name {
@@ -232,6 +270,9 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	for {
 		mu.Lock()
 		doc := current
+		if pending != nil {
+			doc = *pending
+		}
 		if !doc.ready() {
 			mu.Unlock()
 			var deadline <-chan time.Time
@@ -261,10 +302,11 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		mu.Unlock()
 
 		pageData, err := captureDocument(captureCtx)
-		cancel()
 		mu.Lock()
+		interrupted := captureCtx.Err() != nil && ctx.Err() == nil
+		cancel()
 		cancelCapture = nil
-		if current.request != doc.request || current.loader != doc.loader {
+		if interrupted || pending != nil || current.request != doc.request || current.loader != doc.loader {
 			// 本文の取得中に遷移したので、新しい主文書を待つ。
 			mu.Unlock()
 			continue
@@ -275,6 +317,10 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		if err != nil {
 			mu.Unlock()
 			return result, err
+		}
+		if doc.stoppedAfterAbort && pageData.loader != doc.loader {
+			mu.Unlock()
+			return result, fmt.Errorf("document changed after navigation was aborted")
 		}
 		result.html = pageData.HTML
 		snapshot = slices.Clone(ids)
