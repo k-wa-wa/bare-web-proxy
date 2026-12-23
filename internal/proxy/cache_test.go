@@ -73,3 +73,54 @@ func TestVersionedAssets(t *testing.T) {
 		}
 	}
 }
+
+func TestPageCache(t *testing.T) {
+	for _, tc := range []struct {
+		path, control string
+		want          int
+	}{
+		{"/", "public, max-age=0, s-maxage=900", 300},
+		{"/ja/docs/Web/JavaScript", "public, max-age=3600", 300},
+		{"/author/articles/a", "public", 300},
+		{"/2026/12/article.html", "", 300},
+		{"/news/story", "max-age=60", 60},
+		{"/account/details", "", 0},
+		{"/auth/token/foo", "public", 0},
+		{"/", "public, max-age=0, must-revalidate", 0},
+		{"/", "no-store, public", 0},
+		{"/", "no-cache", 0},
+		{"/", "private", 0},
+	} {
+		target := "https://example.org" + tc.path
+		r := httptest.NewRequest("GET", "/proxy?url="+target, nil)
+		h := make(http.Header)
+		if tc.control != "" {
+			h.Set("Cache-Control", tc.control)
+		}
+		if got := pageCacheSeconds(r, target, h); got != tc.want {
+			t.Errorf("%s %s: %d", tc.path, tc.control, got)
+		}
+		if pageCacheSeconds(r, target, nil) != 0 {
+			t.Fatal("missing response headers were cached")
+		}
+	}
+}
+
+func TestSamePage(t *testing.T) {
+	for _, tc := range []struct {
+		target, final string
+		want          bool
+	}{
+		{"https://example.org", "https://example.org/", true},
+		{"http://example.org", "https://example.org/", true},
+		{"http://example.org/blog/test", "https://example.org/blog/test", true},
+		{"http://example.org", "https://other.org/", false},
+		{"https://example.org/", "https://example.org/login", false},
+		{"https://example.org/", "https://example.org/?token=test", false},
+		{"https://example.org/", "http://example.org/", false},
+	} {
+		if samePage(tc.target, tc.final) != tc.want {
+			t.Errorf("%s -> %s", tc.target, tc.final)
+		}
+	}
+}

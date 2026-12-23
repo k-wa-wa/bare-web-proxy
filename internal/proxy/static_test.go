@@ -116,3 +116,35 @@ func TestDirectFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectFailureIsPerURL(t *testing.T) {
+	for _, bad := range []string{"redirect", "oversize", "mismatch"} {
+		t.Run(bad, func(t *testing.T) {
+			h := NewHandler(context.Background())
+			calls := 0
+			h.static.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				status, body := 200, wikiArticle
+				if r.URL.Path == "/wiki/"+bad {
+					switch bad {
+					case "redirect":
+						status = 301
+					case "oversize":
+						body = strings.Repeat(" ", 2<<20) + body
+					case "mismatch":
+						body = newsPage
+					}
+				}
+				return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"text/html; charset=utf-8"}, "Location": {wikiOrigin + "/wiki/Go"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			for _, name := range []string{"Go", bad, bad, "Python", "Go"} {
+				if _, ok := h.static.try(t.Context(), wikiOrigin+"/wiki/"+name, "Mobile", true, false); ok != (name != bad) {
+					t.Errorf("%s direct=%v", name, ok)
+				}
+			}
+			if calls != 4 {
+				t.Errorf("calls=%d", calls)
+			}
+		})
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -18,8 +19,14 @@ func isPublic(h http.Header) bool {
 	return false
 }
 
-// 明示的な有効期間を超えて保存しない。解釈できない指示も保存対象から外す。
-func cacheSeconds(h http.Header) int {
+// サーバーが共有する静的 CSS には、明示された有効期間だけを使う。
+func cacheSeconds(h http.Header) int { return lifetimeSeconds(h, false) }
+
+func lifetimeSeconds(h http.Header, page bool) int {
+	if h == nil {
+		return 0
+	}
+
 	if h.Get("Set-Cookie") != "" || h.Get("Pragma") != "" || h.Get("WWW-Authenticate") != "" {
 		return 0
 	}
@@ -31,13 +38,16 @@ func cacheSeconds(h http.Header) int {
 		}
 	}
 	lifetime := -1
+	mustRevalidate := false
 	for _, part := range strings.FieldsFunc(strings.Join(h.Values("Cache-Control"), ","), func(c rune) bool { return c == ',' || c == '\n' }) {
 		key, value, _ := strings.Cut(strings.ToLower(strings.TrimSpace(part)), "=")
 		switch key {
-		case "public", "immutable", "s-maxage", "stale-while-revalidate", "stale-if-error", "must-revalidate":
+		case "public", "immutable", "s-maxage", "stale-while-revalidate", "stale-if-error":
+		case "must-revalidate":
+			mustRevalidate = true
 		case "max-age":
 			n, err := strconv.Atoi(value)
-			if err != nil || lifetime != -1 || n <= 0 {
+			if err != nil || lifetime != -1 || n < 0 {
 				return 0
 			}
 			lifetime = n
@@ -46,7 +56,11 @@ func cacheSeconds(h http.Header) int {
 		}
 	}
 	if lifetime < 1 {
-		return 0
+		// 公開ページの加工結果だけを端末内で短時間再利用する。
+		if !page || mustRevalidate || h.Get("Expires") != "" || (h.Get("Cache-Control") != "" && !isPublic(h)) {
+			return 0
+		}
+		return 300
 	}
 	age := 0
 	if v := h.Get("Age"); v != "" {
@@ -65,6 +79,32 @@ func cacheSeconds(h http.Header) int {
 	}
 	return max(0, min(300, lifetime-age))
 }
+
+// URL の自動補完と同一ホストの HTTPS 昇格だけを許す。
+func samePage(target, final string) bool {
+	a, err := url.Parse(target)
+	if err != nil {
+		return false
+	}
+	b, err := url.Parse(final)
+	if err != nil {
+		return false
+	}
+	if a.Scheme == "http" && b.Scheme == "https" {
+		a.Scheme = "https"
+	}
+	if a.Path == "" {
+		a.Path = "/"
+	}
+	if b.Path == "" {
+		b.Path = "/"
+	}
+	a.Host = strings.ToLower(a.Host)
+	b.Host = strings.ToLower(b.Host)
+	return a.String() == b.String()
+}
+
+var sensitivePath = regexp.MustCompile(`(?i)(^|[/._-])(account|accounts|admin|auth|oauth2?|callback|checkout|cart|dashboard|inbox|login|logout|me|my|password|private|profile|reset|session|settings|sign-?in|sign-?up|token|verify)([/._-]|$)`)
 
 // 検索、資格情報、任意のクエリや非公開のパスを対象外にする。
 func pageCacheSeconds(r *http.Request, target string, h http.Header) int {
@@ -85,14 +125,8 @@ func pageCacheSeconds(r *http.Request, target string, h http.Header) int {
 	if len(r.URL.Query()) != 1 || len(r.URL.Query()["q"])+len(r.URL.Query()["url"]) != 1 {
 		return 0
 	}
-	switch {
-	case u.Path == "", u.Path == "/", strings.HasPrefix(u.Path, "/examples/"):
-	case strings.HasPrefix(u.Path, "/wiki/"), strings.HasPrefix(u.Path, "/blog/"), strings.HasPrefix(u.Path, "/articles/"), strings.HasPrefix(u.Path, "/docs/"):
-		if !isPublic(h) {
-			return 0
-		}
-	default:
+	if sensitivePath.MatchString(u.Path) {
 		return 0
 	}
-	return cacheSeconds(h)
+	return lifetimeSeconds(h, true)
 }

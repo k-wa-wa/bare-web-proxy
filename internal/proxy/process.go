@@ -57,7 +57,8 @@ func (h *Handler) processHTML(rawHTML string, targetURL string, cssTexts []strin
 func stripTags(doc *goquery.Document, programMode bool) {
 	doc.Find("script, noscript, iframe, img, svg, video, style, link[rel=stylesheet]").Remove()
 	if !programMode {
-		doc.Find("audio, source, track, object, embed, link, base, meta[http-equiv]").Remove()
+		doc.Find("object").RemoveAttr("data")
+		doc.Find("audio, source, track, embed, link, meta[http-equiv]").Remove()
 	}
 }
 
@@ -122,6 +123,12 @@ func (h *Handler) injectCSS(doc *goquery.Document, cssTexts []string) {
 
 func rewriteLinks(doc *goquery.Document, targetURL string) {
 	base, _ := url.Parse(targetURL)
+	if href, ok := doc.Find("base[href]").First().Attr("href"); ok && base != nil {
+		if u, err := base.Parse(strings.TrimSpace(href)); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
+			base = u
+		}
+	}
+	doc.Find("base").Remove()
 
 	doc.Find("a").Each(func(_ int, s *goquery.Selection) {
 		href, exists := s.Attr("href")

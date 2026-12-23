@@ -50,7 +50,7 @@ func NewHandler(allocatorContext context.Context) *Handler {
 	return &Handler{
 		allocatorContext: allocatorContext,
 		assetMap:         buildAssetMap(),
-		static:           staticFetcher{client: newStaticClient(), retryAfter: make(map[string]time.Time)},
+		static:           staticFetcher{client: newStaticClient(), retryAfter: make(map[[32]byte]time.Time)},
 	}
 }
 
@@ -139,7 +139,7 @@ func (h *Handler) HandleProxy(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-DNS-Prefetch-Control", "off")
 	if result.status == 200 {
-		if ttl := pageCacheSeconds(r, targetURL, result.headers); ttl > 0 {
+		if ttl := pageCacheSeconds(r, result.responseURL, result.headers); ttl > 0 {
 			w.Header().Set("Cache-Control", fmt.Sprintf("private, max-age=%d", ttl))
 		}
 	}

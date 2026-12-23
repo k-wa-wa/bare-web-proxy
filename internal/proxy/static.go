@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -70,7 +71,7 @@ func newStaticClient() *http.Client {
 type staticFetcher struct {
 	client      *http.Client
 	mu          sync.Mutex
-	retryAfter  map[string]time.Time
+	retryAfter  map[[32]byte]time.Time
 	cssURL, css string
 	cssExpires  time.Time
 }
@@ -194,8 +195,9 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 	if op == "" {
 		return renderResult{}, false
 	}
+	key := sha256.Sum256([]byte(target))
 	f.mu.Lock()
-	skip := time.Now().Before(f.retryAfter[op])
+	skip := !reload && time.Now().Before(f.retryAfter[key])
 	f.mu.Unlock()
 	if skip {
 		return renderResult{}, false
@@ -204,7 +206,7 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 	defer cancel()
 	start := time.Now()
 	raw, headers, status, err := f.get(ctx, target, ua, "text/html", 2<<20)
-	result := renderResult{route: "direct", html: raw, status: status, headers: headers}
+	result := renderResult{route: "direct", responseURL: target, html: raw, status: status, headers: headers}
 	if status >= 400 {
 		return result, true
 	}
@@ -232,7 +234,17 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 		}
 		slog.Warn("direct fetch unavailable", "template", op, "error", err)
 		f.mu.Lock()
-		f.retryAfter[op] = time.Now().Add(5 * time.Minute)
+		// 上限を設けて記事ごとの失敗記録が増え続けるのを防ぐ。
+		if len(f.retryAfter) >= 256 {
+			for k, until := range f.retryAfter {
+				if time.Now().After(until) {
+					delete(f.retryAfter, k)
+				}
+			}
+		}
+		if len(f.retryAfter) < 256 {
+			f.retryAfter[key] = time.Now().Add(5 * time.Minute)
+		}
 		f.mu.Unlock()
 		return renderResult{}, false
 	}

@@ -179,3 +179,19 @@ func TestProcessHTMLDefaultModeAppliesDomainModifiers(t *testing.T) {
 		t.Errorf("expected domain-specific CSS patch to be applied in default mode, got: %s", out)
 	}
 }
+
+func TestBaseAndObjectFallback(t *testing.T) {
+	h := &Handler{}
+	raw := `<base href="/other/"><base href="/ignored/"><object data="x.swf"><p>FALLBACK</p><a href="x">next</a></object>`
+	out, err := h.processHTML(raw, "https://example.org/base/page", nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "FALLBACK") || strings.Contains(out, "x.swf") || strings.Contains(out, "<base") || !strings.Contains(out, `href="/proxy?url=https%3A%2F%2Fexample.org%2Fother%2Fx"`) {
+		t.Fatal(out)
+	}
+	prog, err := h.processHTML(raw, "https://example.org/base/page", nil, true)
+	if err != nil || !strings.Contains(prog, `href="x"`) || !strings.Contains(prog, "FALLBACK") {
+		t.Fatal(err, prog)
+	}
+}
