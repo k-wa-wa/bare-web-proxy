@@ -18,7 +18,22 @@ import (
 
 // 実ブラウザで主文書・defer・非同期リソースの待機を区別する。
 func TestRenderPage(t *testing.T) {
+	redirects := map[string]string{
+		"/replace":  `<body><p>initial</p><script>location.replace("/final")</script></body>`,
+		"/href":     `<body><script>location.href="/final"</script></body>`,
+		"/head":     `<head><script>location.replace("/final")</script></head>`,
+		"/onload":   `<body onload="location.replace('/final')">initial</body>`,
+		"/chain":    `<body onload="location.replace('/href')">initial</body>`,
+		"/hidden":   `<body style="display:none" onload="setTimeout(() => location.replace('/final'), 100)">initial</body>`,
+		"/to-error": `<script>location.replace("/error")</script>`,
+		"/history":  `<script>history.replaceState(null, "", "/changed")</script><p>changed</p>`,
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if html, ok := redirects[r.URL.Path]; ok {
+			w.Header().Set("Cache-Control", "public, max-age=600")
+			fmt.Fprint(w, html)
+			return
+		}
 		switch r.URL.Path {
 		case "/hang":
 			<-r.Context().Done()
@@ -27,6 +42,9 @@ func TestRenderPage(t *testing.T) {
 			fmt.Fprint(w, `document.querySelector("p").textContent="deferred"`)
 		case "/error":
 			http.Error(w, "error", http.StatusForbidden)
+		case "/final":
+			w.Header().Set("Cache-Control", "no-store")
+			fmt.Fprint(w, `<p>destination</p>`)
 		case "/cookie":
 			w.Header().Set("Set-Cookie", "test=1")
 			fmt.Fprint(w, "<p>cookie</p>")
@@ -60,6 +78,14 @@ func TestRenderPage(t *testing.T) {
 		{"/complete", 200, "deferred", true},
 		{"/async", 200, "deferred", false},
 		{"/frame", 200, "deferred", false},
+		{"/replace", 200, "destination", false},
+		{"/href", 200, "destination", false},
+		{"/head", 200, "destination", false},
+		{"/onload", 200, "destination", false},
+		{"/chain", 200, "destination", false},
+		{"/hidden", 200, "destination", false},
+		{"/to-error", 403, "", false},
+		{"/history", 200, "changed", false},
 		{"/cookie", 200, "cookie", false},
 		{"/error", 403, "", false},
 	} {

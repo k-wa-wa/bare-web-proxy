@@ -77,20 +77,68 @@ func responseHeaders(headers network.Headers) http.Header {
 	return h
 }
 
+// 主フレームの文書ごとに応答と読み込み状態をまとめる。
+type documentLoad struct {
+	frame        cdp.FrameID
+	loader       cdp.LoaderID
+	request      network.RequestID
+	response     *network.Response
+	err          error
+	loadDeadline time.Time
+	loaded       bool
+}
+
+// DOMContentLoaded は必須とし、非同期リソースの完了はその後最大2秒待つ。
+func (d documentLoad) ready() bool {
+	if d.err != nil {
+		return true
+	}
+	if d.response == nil {
+		return false
+	}
+	if d.response.Status >= 400 {
+		return true
+	}
+	return !d.loadDeadline.IsZero() && (d.loaded || !time.Now().Before(d.loadDeadline))
+}
+
+type documentSnapshot struct {
+	HTML   string `json:"html"`
+	URL    string `json:"url"`
+	loader cdp.LoaderID
+}
+
+func captureDocument(ctx context.Context) (documentSnapshot, error) {
+	var snapshot documentSnapshot
+	err := chromedp.Run(ctx,
+		chromedp.WaitVisible("body", chromedp.ByQuery),
+		chromedp.Evaluate(`({html: document.documentElement.outerHTML, url: location.href})`, &snapshot),
+		chromedp.ActionFunc(func(ctx context.Context) error {
+			tree, err := page.GetFrameTree().Do(ctx)
+			if err == nil {
+				snapshot.loader = tree.Frame.LoaderID
+			}
+			return err
+		}),
+	)
+	return snapshot, err
+}
+
 func renderPage(ctx context.Context, targetURL, userAgent string, program, reload bool) (renderResult, error) {
 	start := time.Now()
 	var mu sync.Mutex
 	var ids []cdp.StyleSheetID
 	var transferred int64
 	var sensitive bool
-	// 最初の主文書と同じローダーのイベントだけを待つ。iframe の完了は判定に使わない。
-	var loader cdp.LoaderID
-	var requestID network.RequestID
-	response := make(chan *network.Response, 1)
-	domReady, loaded := make(chan struct{}), make(chan struct{})
-	markDOMReady := sync.OnceFunc(func() { close(domReady) })
-	markLoaded := sync.OnceFunc(func() { close(loaded) })
-	failed := make(chan error, 1)
+	var current documentLoad
+	var cancelCapture context.CancelFunc
+	changed := make(chan struct{}, 1)
+	notify := func() {
+		select {
+		case changed <- struct{}{}:
+		default:
+		}
+	}
 	chromedp.ListenTarget(ctx, func(ev any) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -104,28 +152,47 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		case *css.EventStyleSheetRemoved:
 			ids = slices.DeleteFunc(ids, func(id cdp.StyleSheetID) bool { return id == e.StyleSheetID })
 		case *network.EventRequestWillBeSent:
-			if e.Type == network.ResourceTypeDocument && requestID == "" {
-				loader, requestID = e.LoaderID, e.RequestID
+			if e.Type != network.ResourceTypeDocument || current.frame != "" && current.frame != e.FrameID {
+				return
 			}
-			if e.RequestID == requestID && e.RedirectResponse != nil && !samePage(targetURL, e.Request.URL) {
+			if e.RequestID != current.request || e.LoaderID != current.loader {
+				if current.request != "" {
+					// JS で遷移した場合、元の URL には別文書の結果を保存しない。
+					sensitive = true
+					if cancelCapture != nil {
+						cancelCapture()
+					}
+				}
+				current = documentLoad{frame: e.FrameID, loader: e.LoaderID, request: e.RequestID}
+				notify()
+			}
+			if e.RedirectResponse != nil && !samePage(targetURL, e.Request.URL) {
 				sensitive = true
 			}
 		case *network.EventResponseReceived:
-			if e.Type == network.ResourceTypeDocument && e.RequestID == requestID {
-				response <- e.Response
+			if e.Type == network.ResourceTypeDocument && e.RequestID == current.request && e.LoaderID == current.loader {
+				current.response = e.Response
+				if current.response == nil || current.response.Status == 0 {
+					current.err = fmt.Errorf("missing document response")
+				}
+				notify()
 			}
 		case *network.EventLoadingFailed:
-			if e.RequestID == requestID {
-				failed <- fmt.Errorf("document load failed: %s", e.ErrorText)
+			if e.RequestID == current.request {
+				current.err = fmt.Errorf("document load failed: %s", e.ErrorText)
+				notify()
 			}
 		case *page.EventLifecycleEvent:
-			if loader != "" && e.LoaderID == loader {
-				switch e.Name {
-				case "DOMContentLoaded":
-					markDOMReady()
-				case "load":
-					markLoaded()
-				}
+			if current.loader == "" || e.LoaderID != current.loader || e.FrameID != current.frame {
+				return
+			}
+			switch e.Name {
+			case "DOMContentLoaded":
+				current.loadDeadline = time.Now().Add(2 * time.Second)
+				notify()
+			case "load":
+				current.loaded = true
+				notify()
 			}
 		case *network.EventResponseReceivedExtraInfo:
 			for k := range e.Headers {
@@ -161,51 +228,65 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	if err != nil {
 		return result, err
 	}
-	var document *network.Response
-	select {
-	case <-ctx.Done():
-		return result, ctx.Err()
-	case err := <-failed:
-		return result, err
-	case document = <-response:
+	var snapshot []cdp.StyleSheetID
+	for {
+		mu.Lock()
+		doc := current
+		if !doc.ready() {
+			mu.Unlock()
+			var deadline <-chan time.Time
+			if !doc.loadDeadline.IsZero() && doc.response != nil {
+				deadline = time.After(time.Until(doc.loadDeadline))
+			}
+			select {
+			case <-ctx.Done():
+				return result, ctx.Err()
+			case <-changed:
+			case <-deadline:
+			}
+			continue
+		}
+		if doc.err != nil {
+			mu.Unlock()
+			return result, doc.err
+		}
+		result.status = int(doc.response.Status)
+		if result.status >= 400 {
+			mu.Unlock()
+			return result, nil
+		}
+
+		captureCtx, cancel := context.WithCancel(ctx)
+		cancelCapture = cancel
+		mu.Unlock()
+
+		pageData, err := captureDocument(captureCtx)
+		cancel()
+		mu.Lock()
+		cancelCapture = nil
+		if current.request != doc.request || current.loader != doc.loader {
+			// 本文の取得中に遷移したので、新しい主文書を待つ。
+			mu.Unlock()
+			continue
+		}
+		if current.err != nil {
+			err = current.err
+		}
+		if err != nil {
+			mu.Unlock()
+			return result, err
+		}
+		result.html = pageData.HTML
+		snapshot = slices.Clone(ids)
+		result.bytes = transferred
+		if doc.loaded && !sensitive && !doc.response.FromServiceWorker &&
+			pageData.loader == doc.loader && pageData.URL == doc.response.URL && samePage(targetURL, doc.response.URL) {
+			result.responseURL = doc.response.URL
+			result.headers = responseHeaders(doc.response.Headers)
+		}
+		mu.Unlock()
+		break
 	}
-	if document == nil || document.Status == 0 {
-		return result, fmt.Errorf("missing document response")
-	}
-	result.status = int(document.Status)
-	if result.status >= 400 {
-		return result, nil
-	}
-	// DOMContentLoaded までは defer も含めて必ず待つ。遅い非同期リソースは本文を妨げない。
-	select {
-	case <-ctx.Done():
-		return result, ctx.Err()
-	case err := <-failed:
-		return result, err
-	case <-domReady:
-	}
-	complete := false
-	select {
-	case <-ctx.Done():
-		return result, ctx.Err()
-	case err := <-failed:
-		return result, err
-	case <-loaded:
-		complete = true
-	case <-time.After(2 * time.Second):
-	}
-	err = chromedp.Run(ctx, chromedp.WaitVisible("body", chromedp.ByQuery), chromedp.Evaluate("document.documentElement.outerHTML", &result.html))
-	if err != nil {
-		return result, err
-	}
-	mu.Lock()
-	snapshot := slices.Clone(ids)
-	result.bytes = transferred
-	if complete && !sensitive && samePage(targetURL, document.URL) && !document.FromServiceWorker {
-		result.responseURL = document.URL
-		result.headers = responseHeaders(document.Headers)
-	}
-	mu.Unlock()
 	result.route = "chrome"
 	result.renderTime = time.Since(start)
 	start = time.Now()
