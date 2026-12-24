@@ -42,6 +42,7 @@ var blockedURLPatterns = []*network.BlockPattern{
 	{URLPattern: "*://*:*/*.otf", Block: true},
 	// 広告・アナリティクス・トラッカー
 	{URLPattern: "*://*.google-analytics.com/*", Block: true},
+	{URLPattern: "https://www.google.com:*/g/collect*", Block: true},
 	{URLPattern: "*://*.googlesyndication.com/*", Block: true},
 	{URLPattern: "*://*.doubleclick.net/*", Block: true},
 	{URLPattern: "*://*analytics*/*", Block: true},
@@ -156,12 +157,12 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		default:
 		}
 	}
-	finishRequest := func(id network.RequestID, failed bool) {
+	finishRequest := func(id network.RequestID, exclude bool) {
 		if !inFlight[id] {
 			return
 		}
 		delete(inFlight, id)
-		if failed {
+		if exclude {
 			noStore = true
 		}
 		if len(inFlight) == 0 {
@@ -174,7 +175,8 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		switch e := ev.(type) {
 		case *network.EventLoadingFinished:
 			transferred += int64(e.EncodedDataLength)
-			finishRequest(e.RequestID, false)
+			// HTML の取得中に完了した通信の結果は、まだ本文に反映されていないことがある。
+			finishRequest(e.RequestID, cancelCapture != nil)
 			if doc := documentFor(e.RequestID); doc != nil && !doc.domReady {
 				doc.loadDeadline = time.Now().Add(scriptWait)
 				notify()
@@ -188,10 +190,6 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		case *network.EventRequestWillBeSent:
 			if e.Type == network.ResourceTypeFetch || e.Type == network.ResourceTypeXHR {
 				inFlight[e.RequestID] = true
-				if cancelCapture != nil {
-					// HTML の取得中に始まって完了した通信も保存対象から外す。
-					noStore = true
-				}
 			}
 			if e.Type != network.ResourceTypeDocument {
 				return
@@ -369,7 +367,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		result.html = pageData.HTML
 		snapshot = slices.Clone(ids)
 		result.bytes = transferred
-		if complete && !noStore && !doc.response.FromServiceWorker &&
+		if complete && len(inFlight) == 0 && !noStore && !doc.response.FromServiceWorker &&
 			pageData.loader == doc.loader && pageData.URL == doc.response.URL && samePage(targetURL, doc.response.URL) {
 			result.responseURL = doc.response.URL
 			result.headers = responseHeaders(doc.response.Headers)
