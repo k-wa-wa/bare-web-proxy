@@ -92,7 +92,7 @@ type documentLoad struct {
 // 主文書の受信完了後に限り、スクリプトが解析を止めた場合の待機に上限を設ける。
 const scriptWait = 5 * time.Second
 
-func (d documentLoad) ready() bool {
+func (d documentLoad) ready(requestsPending bool) bool {
 	if d.err != nil {
 		return true
 	}
@@ -102,7 +102,7 @@ func (d documentLoad) ready() bool {
 	if d.response.Status >= 400 || d.stoppedEarly {
 		return true
 	}
-	return !d.loadDeadline.IsZero() && (d.loaded || !time.Now().Before(d.loadDeadline))
+	return (d.loaded && !requestsPending) || (!d.loadDeadline.IsZero() && !time.Now().Before(d.loadDeadline))
 }
 
 type documentSnapshot struct {
@@ -156,13 +156,25 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		default:
 		}
 	}
+	finishRequest := func(id network.RequestID, failed bool) {
+		if !inFlight[id] {
+			return
+		}
+		delete(inFlight, id)
+		if failed {
+			noStore = true
+		}
+		if len(inFlight) == 0 {
+			notify()
+		}
+	}
 	chromedp.ListenTarget(ctx, func(ev any) {
 		mu.Lock()
 		defer mu.Unlock()
 		switch e := ev.(type) {
 		case *network.EventLoadingFinished:
 			transferred += int64(e.EncodedDataLength)
-			delete(inFlight, e.RequestID)
+			finishRequest(e.RequestID, false)
 			if doc := documentFor(e.RequestID); doc != nil && !doc.domReady {
 				doc.loadDeadline = time.Now().Add(scriptWait)
 				notify()
@@ -214,10 +226,8 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 				notify()
 			}
 		case *network.EventLoadingFailed:
-			if inFlight[e.RequestID] {
-				delete(inFlight, e.RequestID)
-				noStore = true
-			}
+			// プロキシ自身が遮断した画像・計測通信は読み込み失敗に含めない。
+			finishRequest(e.RequestID, e.BlockedReason != network.BlockedReasonInspector)
 			if doc := documentFor(e.RequestID); doc != nil {
 				if doc == pending && current.request != "" && e.Canceled && e.ErrorText == "net::ERR_ABORTED" {
 					// 直後に別の遷移が始まることがあるため、ここでは本文を確定しない。
@@ -259,6 +269,10 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 				notify()
 			case "load":
 				current.loaded = true
+				// 短い fetch・XHR が終われば即座に進む。解析後の2秒の上限は延ばさない。
+				if deadline := time.Now().Add(300 * time.Millisecond); deadline.Before(current.loadDeadline) {
+					current.loadDeadline = deadline
+				}
 				notify()
 			}
 		case *network.EventResponseReceivedExtraInfo:
@@ -302,7 +316,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		if pending != nil {
 			doc = *pending
 		}
-		if !doc.ready() {
+		if !doc.ready(len(inFlight) > 0) {
 			mu.Unlock()
 			var deadline <-chan time.Time
 			if !doc.loadDeadline.IsZero() && doc.response != nil {

@@ -24,6 +24,9 @@ func TestRenderPage(t *testing.T) {
 		"/stop":          `<p>original</p><script>window.stop()</script>`,
 		"/fetch":         `<p>loading</p><script type="module">fetch("/hang")</script>`,
 		"/xhr":           `<p>loading</p><script>const x=new XMLHttpRequest();x.open("GET","/hang");x.send()</script>`,
+		"/blocked":       `<p>original</p><script>fetch("/analytics.gif").catch(()=>{})</script>`,
+		"/brief":         `<p>loading</p><script>fetch("/brief-text").then(r=>r.text()).then(t=>document.querySelector("p").textContent=t)</script>`,
+		"/failed-fetch":  `<p>loading</p><script>fetch("/broken").then(r=>r.text())</script>`,
 		"/fetched":       `<p>loading</p><script>const x=new XMLHttpRequest();x.open("GET","/text",false);x.send();document.querySelector("p").textContent=x.responseText</script>`,
 		"/delayed":       `<script defer src="/slow.js"></script><p>loading</p>`,
 		"/intent":        `<p>original</p><script>location.href="intent://open"</script>`,
@@ -60,6 +63,9 @@ func TestRenderPage(t *testing.T) {
 				panic(http.ErrAbortHandler)
 			}
 			<-r.Context().Done()
+		case "/brief-text":
+			time.Sleep(100 * time.Millisecond)
+			fmt.Fprint(w, "brief result")
 		case "/text":
 			fmt.Fprint(w, "fetched")
 		case "/slow.js":
@@ -111,6 +117,9 @@ func TestRenderPage(t *testing.T) {
 		{"/stop", 200, "original", false},
 		{"/fetch", 200, "loading", false},
 		{"/xhr", 200, "loading", false},
+		{"/blocked", 200, "original", true},
+		{"/brief", 200, "brief result", true},
+		{"/failed-fetch", 200, "loading", false},
 		{"/fetched", 200, "fetched", true},
 		{"/delayed", 200, "loading ready", true},
 		{"/intent", 200, "original", false},
