@@ -18,23 +18,54 @@ import (
 
 // 実ブラウザで主文書・defer・非同期リソースの待機を区別する。
 func TestRenderPage(t *testing.T) {
-	redirects := map[string]string{
-		"/replace":  `<body><p>initial</p><script>location.replace("/final")</script></body>`,
-		"/href":     `<body><script>location.href="/final"</script></body>`,
-		"/head":     `<head><script>location.replace("/final")</script></head>`,
-		"/onload":   `<body onload="location.replace('/final')">initial</body>`,
-		"/chain":    `<body onload="location.replace('/href')">initial</body>`,
-		"/hidden":   `<body style="display:none" onload="setTimeout(() => location.replace('/final'), 100)">initial</body>`,
-		"/to-error": `<script>location.replace("/error")</script>`,
-		"/history":  `<script>history.replaceState(null, "", "/changed")</script><p>changed</p>`,
+	pages := map[string]string{
+		"/sync":          `<p>original</p><script src="/hang"></script>`,
+		"/defer":         `<p>original</p><script defer src="/hang"></script>`,
+		"/stop":          `<p>original</p><script>window.stop()</script>`,
+		"/fetch":         `<p>loading</p><script type="module">fetch("/hang")</script>`,
+		"/xhr":           `<p>loading</p><script>const x=new XMLHttpRequest();x.open("GET","/hang");x.send()</script>`,
+		"/fetched":       `<p>loading</p><script>const x=new XMLHttpRequest();x.open("GET","/text",false);x.send();document.querySelector("p").textContent=x.responseText</script>`,
+		"/delayed":       `<script defer src="/slow.js"></script><p>loading</p>`,
+		"/intent":        `<p>original</p><script>location.href="intent://open"</script>`,
+		"/attachment":    `<body onload="location.href='/file'">original</body>`,
+		"/no-content":    `<p>original</p><script>location.href="/empty"</script>`,
+		"/double":        `<p>original</p><script>location.href="/hang";location.href="/final"</script>`,
+		"/onload-double": `<body onload="location.href='/hang';location.href='/final'">original</body>`,
+		"/to-broken":     `<p>original</p><script>location.href="/broken"</script>`,
+		"/replace":       `<body><p>initial</p><script>location.replace("/final")</script></body>`,
+		"/href":          `<body><script>location.href="/final"</script></body>`,
+		"/head":          `<head><script>location.replace("/final")</script></head>`,
+		"/onload":        `<body onload="location.replace('/final')">initial</body>`,
+		"/chain":         `<body onload="location.replace('/href')">initial</body>`,
+		"/hidden":        `<body style="display:none" onload="setTimeout(() => location.replace('/final'), 100)">initial</body>`,
+		"/to-error":      `<script>location.replace("/error")</script>`,
+		"/history":       `<script>history.replaceState(null, "", "/changed")</script><p>changed</p>`,
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if html, ok := redirects[r.URL.Path]; ok {
+		if html, ok := pages[r.URL.Path]; ok {
 			w.Header().Set("Cache-Control", "public, max-age=600")
 			fmt.Fprint(w, html)
 			return
 		}
 		switch r.URL.Path {
+		case "/empty":
+			w.WriteHeader(http.StatusNoContent)
+		case "/file":
+			w.Header().Set("Content-Disposition", "attachment; filename=test.txt")
+			fmt.Fprint(w, "attachment")
+		case "/broken", "/stream":
+			fmt.Fprint(w, "<p>partial</p>")
+			w.(http.Flusher).Flush()
+			if r.URL.Path == "/broken" {
+				panic(http.ErrAbortHandler)
+			}
+			<-r.Context().Done()
+		case "/text":
+			fmt.Fprint(w, "fetched")
+		case "/slow.js":
+			w.Header().Set("Content-Type", "application/javascript")
+			time.Sleep(300 * time.Millisecond)
+			fmt.Fprint(w, `document.querySelector("p").textContent+=" ready"`)
 		case "/hang":
 			<-r.Context().Done()
 		case "/defer.js":
@@ -75,6 +106,18 @@ func TestRenderPage(t *testing.T) {
 		content   string
 		cacheable bool
 	}{
+		{"/sync", 200, "original", false},
+		{"/defer", 200, "original", false},
+		{"/stop", 200, "original", false},
+		{"/fetch", 200, "loading", false},
+		{"/xhr", 200, "loading", false},
+		{"/fetched", 200, "fetched", true},
+		{"/delayed", 200, "loading ready", true},
+		{"/intent", 200, "original", false},
+		{"/attachment", 200, "original", false},
+		{"/no-content", 200, "original", false},
+		{"/double", 200, "destination", false},
+		{"/onload-double", 200, "destination", false},
 		{"/complete", 200, "deferred", true},
 		{"/async", 200, "deferred", false},
 		{"/frame", 200, "deferred", false},
@@ -89,7 +132,7 @@ func TestRenderPage(t *testing.T) {
 		{"/cookie", 200, "cookie", false},
 		{"/error", 403, "", false},
 	} {
-		t.Run(tc.path, func(t *testing.T) {
+		t.Run(strings.TrimPrefix(tc.path, "/"), func(t *testing.T) {
 			tab, closeTab := chromedp.NewContext(browser)
 			defer closeTab()
 			ctx, cancel := context.WithTimeout(tab, 8*time.Second)
@@ -103,16 +146,31 @@ func TestRenderPage(t *testing.T) {
 			}
 		})
 	}
-	t.Run("main timeout", func(t *testing.T) {
-		tab, closeTab := chromedp.NewContext(browser)
-		defer closeTab()
-		ctx, cancel := context.WithTimeout(tab, time.Second)
-		defer cancel()
-		_, err := renderPage(ctx, server.URL+"/hang", defaultUserAgent, false, false)
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Errorf("got %v", err)
-		}
-	})
+	for _, path := range []string{"/broken", "/to-broken", "/empty", "/file", "/hang", "/stream"} {
+		t.Run(strings.TrimPrefix(path, "/"), func(t *testing.T) {
+			tab, closeTab := chromedp.NewContext(browser)
+			defer closeTab()
+			timeout := 8 * time.Second
+			want := reasonRenderFailed
+			switch path {
+			case "/hang":
+				timeout = time.Second
+				want = reasonRenderTimeout
+			case "/stream":
+				timeout = scriptWait + time.Second
+				want = reasonRenderTimeout
+			}
+			ctx, cancel := context.WithTimeout(tab, timeout)
+			defer cancel()
+			_, err := renderPage(ctx, server.URL+path, defaultUserAgent, false, false)
+			if err == nil {
+				t.Fatal("unexpected success")
+			}
+			if reason, _, _ := classifyRenderError(err); reason != want {
+				t.Errorf("got %v", err)
+			}
+		})
+	}
 }
 
 type stylesheetExecutor struct{ last chan struct{} }

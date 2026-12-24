@@ -2,12 +2,15 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
 	"strings"
 	"testing"
+	"time"
 )
 
 const wikiArticle = `<html class="client-nojs"><head>
@@ -91,29 +94,72 @@ func TestDirectRequests(t *testing.T) {
 }
 
 func TestDirectFailure(t *testing.T) {
-	for _, status := range []int{200, 302, 403, 503} {
-		h := NewHandler(context.Background())
-		calls := 0
-		h.static.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
-			calls++
-			return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": {"text/html; charset=utf-8"}, "Location": {"http://127.0.0.1/"}}, Body: io.NopCloser(strings.NewReader("incomplete"))}, nil
-		})
-		if status >= 400 {
-			w := httptest.NewRecorder()
-			h.HandleProxy(w, httptest.NewRequest("GET", "/proxy?url="+newsOrigin, nil))
-			if w.Code != 502 || !strings.Contains(w.Body.String(), "render_blocked") || w.Header().Get("Cache-Control") != "no-store" {
-				t.Fatal(w.Code, w.Body)
-			}
-		} else {
-			for range 2 {
-				if _, ok := h.static.try(context.Background(), newsOrigin, "Mobile", false, false); ok {
-					t.Fatalf("accepted %d", status)
+	for _, tc := range []struct {
+		status   int
+		header   http.Header
+		fallback bool
+	}{
+		{200, nil, true},
+		{302, nil, true},
+		{403, nil, true},
+		{419, nil, true},
+		{403, http.Header{"Www-Authenticate": {"Basic"}}, false},
+		{419, http.Header{"Retry-After": {"120"}}, false},
+		{401, nil, false},
+		{404, nil, false},
+		{429, nil, false},
+		{503, nil, false},
+	} {
+		t.Run(fmt.Sprint(tc.status), func(t *testing.T) {
+			h := NewHandler(t.Context())
+			calls := 0
+			h.static.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				calls++
+				headers := http.Header{"Content-Type": {"text/html; charset=utf-8"}, "Location": {"http://127.0.0.1/"}}
+				for k, v := range tc.header {
+					headers[k] = v
+				}
+				return &http.Response{StatusCode: tc.status, Header: headers, Body: io.NopCloser(strings.NewReader("incomplete"))}, nil
+			})
+			if tc.fallback {
+				for _, reload := range []bool{false, false, true} {
+					if _, ok := h.static.try(t.Context(), newsOrigin, "Mobile", false, reload); ok {
+						t.Fatalf("accepted %d", tc.status)
+					}
+				}
+			} else {
+				w := httptest.NewRecorder()
+				h.HandleProxy(w, httptest.NewRequest("GET", "/proxy?url="+newsOrigin, nil))
+				var failure errorResponse
+				if err := json.Unmarshal(w.Body.Bytes(), &failure); err != nil || w.Code != 502 || failure.Reason != reasonRenderBlocked || failure.Status != tc.status || w.Header().Get("Cache-Control") != "no-store" {
+					t.Fatal(w.Code, w.Body)
 				}
 			}
+			if calls != 1 {
+				t.Errorf("status %d: %d calls", tc.status, calls)
+			}
+		})
+	}
+}
+
+func TestDirectFailureAtCapacity(t *testing.T) {
+	h := NewHandler(t.Context())
+	now := time.Now()
+	for i := range 256 {
+		h.static.retryAfter[[32]byte{byte(i)}] = now.Add(time.Minute + time.Duration(i)*time.Second)
+	}
+	calls := 0
+	h.static.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 419, Body: http.NoBody}, nil
+	})
+	for range 2 {
+		if _, ok := h.static.try(t.Context(), newsOrigin, "Mobile", false, false); ok {
+			t.Fatal("expected Chrome")
 		}
-		if calls != 1 {
-			t.Errorf("status %d: %d calls", status, calls)
-		}
+	}
+	if _, exists := h.static.retryAfter[[32]byte{}]; exists || calls != 1 || len(h.static.retryAfter) != 256 {
+		t.Fatalf("oldest=%v calls=%d size=%d", exists, calls, len(h.static.retryAfter))
 	}
 }
 

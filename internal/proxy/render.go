@@ -79,16 +79,19 @@ func responseHeaders(headers network.Headers) http.Header {
 
 // 主フレームの文書ごとに応答と読み込み状態をまとめる。
 type documentLoad struct {
-	loader            cdp.LoaderID
-	request           network.RequestID
-	response          *network.Response
-	err               error
-	loadDeadline      time.Time
-	loaded            bool
-	stoppedAfterAbort bool
+	loader       cdp.LoaderID
+	request      network.RequestID
+	response     *network.Response
+	err          error
+	loadDeadline time.Time
+	loaded       bool
+	domReady     bool
+	stoppedEarly bool
 }
 
-// 通常は DOMContentLoaded の後、非同期リソースの完了を最大2秒待つ。
+// 主文書の受信完了後に限り、スクリプトが解析を止めた場合の待機に上限を設ける。
+const scriptWait = 5 * time.Second
+
 func (d documentLoad) ready() bool {
 	if d.err != nil {
 		return true
@@ -96,7 +99,7 @@ func (d documentLoad) ready() bool {
 	if d.response == nil {
 		return false
 	}
-	if d.response.Status >= 400 || d.stoppedAfterAbort {
+	if d.response.Status >= 400 || d.stoppedEarly {
 		return true
 	}
 	return !d.loadDeadline.IsZero() && (d.loaded || !time.Now().Before(d.loadDeadline))
@@ -129,7 +132,8 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	var mu sync.Mutex
 	var ids []cdp.StyleSheetID
 	var transferred int64
-	var sensitive bool
+	var noStore bool
+	inFlight := make(map[network.RequestID]bool)
 	var mainFrame cdp.FrameID
 	var current documentLoad
 	var pending *documentLoad
@@ -158,6 +162,11 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		switch e := ev.(type) {
 		case *network.EventLoadingFinished:
 			transferred += int64(e.EncodedDataLength)
+			delete(inFlight, e.RequestID)
+			if doc := documentFor(e.RequestID); doc != nil && !doc.domReady {
+				doc.loadDeadline = time.Now().Add(scriptWait)
+				notify()
+			}
 		case *css.EventStyleSheetAdded:
 			if !program {
 				ids = append(ids, e.Header.StyleSheetID)
@@ -165,6 +174,13 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		case *css.EventStyleSheetRemoved:
 			ids = slices.DeleteFunc(ids, func(id cdp.StyleSheetID) bool { return id == e.StyleSheetID })
 		case *network.EventRequestWillBeSent:
+			if e.Type == network.ResourceTypeFetch || e.Type == network.ResourceTypeXHR {
+				inFlight[e.RequestID] = true
+				if cancelCapture != nil {
+					// HTML の取得中に始まって完了した通信も保存対象から外す。
+					noStore = true
+				}
+			}
 			if e.Type != network.ResourceTypeDocument {
 				return
 			}
@@ -176,7 +192,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 			}
 			if pending == nil || pending.request != e.RequestID || pending.loader != e.LoaderID {
 				if current.request != "" {
-					sensitive = true
+					noStore = true
 					if cancelCapture != nil {
 						cancelCapture()
 					}
@@ -186,7 +202,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 				notify()
 			}
 			if e.RedirectResponse != nil && !samePage(targetURL, e.Request.URL) {
-				sensitive = true
+				noStore = true
 			}
 		case *network.EventResponseReceived:
 			doc := documentFor(e.RequestID)
@@ -198,12 +214,19 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 				notify()
 			}
 		case *network.EventLoadingFailed:
+			if inFlight[e.RequestID] {
+				delete(inFlight, e.RequestID)
+				noStore = true
+			}
 			if doc := documentFor(e.RequestID); doc != nil {
 				if doc == pending && current.request != "" && e.Canceled && e.ErrorText == "net::ERR_ABORTED" {
 					// 直後に別の遷移が始まることがあるため、ここでは本文を確定しない。
 					aborted = true
 				} else {
 					doc.err = fmt.Errorf("document load failed: %s", e.ErrorText)
+					if cancelCapture != nil {
+						cancelCapture()
+					}
 				}
 				notify()
 			}
@@ -214,10 +237,15 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 				notify()
 			}
 		case *page.EventFrameStoppedLoading:
-			if e.FrameID == mainFrame && pending != nil && aborted {
-				// アプリ起動や添付ファイルの取得では元の DOMContentLoaded が来ないことがある。
+			if e.FrameID != mainFrame {
+				return
+			}
+			if pending != nil && aborted {
 				pending = nil
-				current.stoppedAfterAbort = true
+			}
+			// window.stop() やアプリ起動では DOMContentLoaded が来ないことがある。
+			if pending == nil && (!current.domReady || aborted) {
+				current.stoppedEarly = true
 				notify()
 			}
 		case *page.EventLifecycleEvent:
@@ -226,6 +254,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 			}
 			switch e.Name {
 			case "DOMContentLoaded":
+				current.domReady = true
 				current.loadDeadline = time.Now().Add(2 * time.Second)
 				notify()
 			case "load":
@@ -235,13 +264,13 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		case *network.EventResponseReceivedExtraInfo:
 			for k := range e.Headers {
 				if strings.EqualFold(k, "Set-Cookie") {
-					sensitive = true
+					noStore = true
 				}
 			}
 		case *network.EventRequestWillBeSentExtraInfo:
 			for k := range e.Headers {
 				if strings.EqualFold(k, "Cookie") || strings.EqualFold(k, "Authorization") {
-					sensitive = true
+					noStore = true
 				}
 			}
 		}
@@ -297,6 +326,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 			return result, nil
 		}
 
+		complete := doc.domReady && doc.loaded && !doc.stoppedEarly && len(inFlight) == 0
 		captureCtx, cancel := context.WithCancel(ctx)
 		cancelCapture = cancel
 		mu.Unlock()
@@ -318,14 +348,14 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 			mu.Unlock()
 			return result, err
 		}
-		if doc.stoppedAfterAbort && pageData.loader != doc.loader {
+		if doc.stoppedEarly && pageData.loader != doc.loader {
 			mu.Unlock()
 			return result, fmt.Errorf("document changed after navigation was aborted")
 		}
 		result.html = pageData.HTML
 		snapshot = slices.Clone(ids)
 		result.bytes = transferred
-		if doc.loaded && !sensitive && !doc.response.FromServiceWorker &&
+		if complete && !noStore && !doc.response.FromServiceWorker &&
 			pageData.loader == doc.loader && pageData.URL == doc.response.URL && samePage(targetURL, doc.response.URL) {
 			result.responseURL = doc.response.URL
 			result.headers = responseHeaders(doc.response.Headers)

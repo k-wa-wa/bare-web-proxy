@@ -89,7 +89,7 @@ func (f *staticFetcher) get(ctx context.Context, target, ua, kind string, limit 
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return "", nil, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return "", resp.Header, resp.StatusCode, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	typ, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if err != nil || typ != kind || !strings.EqualFold(params["charset"], "utf-8") || resp.Header.Get("Refresh") != "" {
@@ -123,7 +123,6 @@ func staticStyles(raw, op string) (paths, inline []string, err error) {
 	// 一覧の本文と既知のスクリプトと CSS の組を毎回確かめる。
 	if doc.Find("html").AttrOr("op", "") != op ||
 		doc.Find("#hnmain .athing.submission .titleline a[href]").Length() == 0 ||
-
 		doc.Find("style,noscript").Length() != 0 ||
 		sheets.Length() != 1 || !newsCSS.MatchString(path) || scripts.Length() != 1 ||
 		src != "hn.js?"+strings.TrimPrefix(path, "news.css?") {
@@ -197,7 +196,8 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 	}
 	key := sha256.Sum256([]byte(target))
 	f.mu.Lock()
-	skip := !reload && time.Now().Before(f.retryAfter[key])
+	// 休止中の再読み込みも Chrome で最新の文書を取得する。
+	skip := time.Now().Before(f.retryAfter[key])
 	f.mu.Unlock()
 	if skip {
 		return renderResult{}, false
@@ -207,7 +207,10 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 	start := time.Now()
 	raw, headers, status, err := f.get(ctx, target, ua, "text/html", 2<<20)
 	result := renderResult{route: "direct", responseURL: target, html: raw, status: status, headers: headers}
-	if status >= 400 {
+	// 直接取得だけが拒否されることがある。認証要求や再試行の制限があれば再取得しない。
+	retryInChrome := (status == http.StatusForbidden || status == 419) &&
+		headers.Get("WWW-Authenticate") == "" && headers.Get("Retry-After") == ""
+	if status >= 400 && !retryInChrome {
 		return result, true
 	}
 	var paths, inline []string
@@ -234,17 +237,18 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 		}
 		slog.Warn("direct fetch unavailable", "template", op, "error", err)
 		f.mu.Lock()
-		// 上限を設けて記事ごとの失敗記録が増え続けるのを防ぐ。
-		if len(f.retryAfter) >= 256 {
+		// 満杯なら最も古い記録を外し、新たに失敗した記事の二重取得を抑える。
+		if _, exists := f.retryAfter[key]; !exists && len(f.retryAfter) >= 256 {
+			var oldest [32]byte
+			var earliest time.Time
 			for k, until := range f.retryAfter {
-				if time.Now().After(until) {
-					delete(f.retryAfter, k)
+				if earliest.IsZero() || until.Before(earliest) {
+					oldest, earliest = k, until
 				}
 			}
+			delete(f.retryAfter, oldest)
 		}
-		if len(f.retryAfter) < 256 {
-			f.retryAfter[key] = time.Now().Add(5 * time.Minute)
-		}
+		f.retryAfter[key] = time.Now().Add(5 * time.Minute)
 		f.mu.Unlock()
 		return renderResult{}, false
 	}
