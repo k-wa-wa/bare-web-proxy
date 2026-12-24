@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -114,17 +115,18 @@ func (d documentLoad) ready(requestsSettled bool) bool {
 }
 
 type documentSnapshot struct {
-	HTML   string `json:"html"`
-	URL    string `json:"url"`
-	loader cdp.LoaderID
-	media  map[cdp.BackendNodeID]string
+	HTML    string `json:"html"`
+	URL     string `json:"url"`
+	BaseURI string `json:"baseURI"`
+	loader  cdp.LoaderID
+	media   map[cdp.BackendNodeID]string
 }
 
 func captureDocument(ctx context.Context, program bool) (documentSnapshot, error) {
 	var snapshot documentSnapshot
 	err := chromedp.Run(ctx,
 		chromedp.WaitVisible("body", chromedp.ByQuery),
-		chromedp.Evaluate(`({html: document.documentElement.outerHTML, url: location.href})`, &snapshot),
+		chromedp.Evaluate(`({html: document.documentElement.outerHTML, url: location.href, baseURI: document.baseURI})`, &snapshot),
 		chromedp.ActionFunc(func(ctx context.Context) error {
 			tree, err := page.GetFrameTree().Do(ctx)
 			if err == nil {
@@ -152,6 +154,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	start := time.Now()
 	var mu sync.Mutex
 	var sheets []*css.StyleSheetHeader
+	redirects := make(map[string]string)
 	var transferred int64
 	var noStore bool
 	inFlight := make(map[network.RequestID]bool)
@@ -212,6 +215,9 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		case *css.EventStyleSheetRemoved:
 			sheets = slices.DeleteFunc(sheets, func(h *css.StyleSheetHeader) bool { return h.StyleSheetID == e.StyleSheetID })
 		case *network.EventRequestWillBeSent:
+			if !program && e.FrameID == mainFrame && e.Type == network.ResourceTypeStylesheet && e.RedirectResponse != nil {
+				redirects[e.RedirectResponse.URL] = e.Request.URL
+			}
 			if e.Type == network.ResourceTypeFetch || e.Type == network.ResourceTypeXHR {
 				inFlight[e.RequestID] = true
 			}
@@ -334,6 +340,8 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		return result, err
 	}
 	var snapshot []*css.StyleSheetHeader
+	var cssRedirects map[string]string
+	var baseURI string
 	var media map[cdp.BackendNodeID]string
 	for {
 		mu.Lock()
@@ -398,6 +406,8 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		}
 		result.html = pageData.HTML
 		snapshot = slices.Clone(sheets)
+		cssRedirects = maps.Clone(redirects)
+		baseURI = pageData.BaseURI
 		media = pageData.media
 		result.bytes = transferred
 		if complete && len(inFlight) == 0 && !noStore && !doc.response.FromServiceWorker &&
@@ -412,8 +422,15 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	result.renderTime = time.Since(start)
 	start = time.Now()
 	result.css, err = fetchStylesheets(cdp.WithExecutor(ctx, chromedp.FromContext(ctx).Target), snapshot, media)
+	var importErr error
+	if len(snapshot) > 0 {
+		result.css, importErr = inlineImports(snapshot, result.css, baseURI, cssRedirects)
+		if importErr != nil {
+			slog.Warn("stylesheet import incomplete", "error", importErr)
+		}
+	}
 	result.cssTime = time.Since(start)
-	if err != nil {
+	if err != nil || importErr != nil {
 		result.headers = nil
 	}
 	return result, ctx.Err()
