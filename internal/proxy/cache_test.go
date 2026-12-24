@@ -58,7 +58,7 @@ func TestVersionedAssets(t *testing.T) {
 		}
 	}
 	raw := `<html><head><base href="https://example.org/"><link rel="preload" href="img"><link rel="prefetch" href="data"><meta http-equiv="refresh" content="1"></head><body style="color:blue">本文</body></html>`
-	out, err := h.processHTML(raw, "https://example.com", []string{"body{color:red}"}, false)
+	out, err := h.processHTML(raw, "https://example.com", []stylesheet{{text: "body{color:red}"}}, false)
 	if err != nil {
 		t.Fatal(err)
 	}

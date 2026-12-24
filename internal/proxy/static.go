@@ -110,7 +110,7 @@ func staticStyles(raw, op string) (paths, inline []string, err error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	if !strings.HasSuffix(strings.TrimSpace(raw), "</html>") || !strings.Contains(raw, "</body>") || doc.Find("base,meta[http-equiv],iframe").Length() != 0 {
+	if !strings.HasSuffix(strings.TrimSpace(raw), "</html>") || !strings.Contains(raw, "</body>") || doc.Find("base,meta[http-equiv],iframe,link[rel=stylesheet][media],style[media]").Length() != 0 {
 		return nil, nil, fmt.Errorf("incomplete or unsupported document")
 	}
 	if op == "minerva" {
@@ -138,7 +138,7 @@ func wikiStyles(doc *goquery.Document) (paths, inline []string, err error) {
 	if scripts.Length() != 1 || scripts.AttrOr("src", "") != startup ||
 		body.Find("#firstHeading").Length() != 1 ||
 		strings.TrimSpace(body.Find(`#mw-content-text .mw-parser-output > section[data-mw-section-id="0"] p`).Text()) == "" ||
-		doc.Find("style:not([data-mw-deduplicate]),link[rel=stylesheet][media],body link[rel=stylesheet]").Length() != 0 {
+		doc.Find("style:not([data-mw-deduplicate]),body link[rel=stylesheet]").Length() != 0 {
 		return nil, nil, fmt.Errorf("unrecognized article template")
 	}
 	for _, script := range doc.Find("script:not([src])").EachIter() {
@@ -221,14 +221,17 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 	if err == nil && !program {
 		start = time.Now()
 		var wg sync.WaitGroup
-		texts := make([]string, len(paths))
+		texts := make([]stylesheet, len(paths), len(paths)+len(inline))
 		errs := make([]error, len(paths))
 		for i, path := range paths {
-			wg.Go(func() { texts[i], errs[i] = f.stylesheet(ctx, path, ua, reload) })
+			wg.Go(func() { texts[i].text, errs[i] = f.stylesheet(ctx, path, ua, reload) })
 		}
 		wg.Wait()
 		err = errors.Join(errs...)
-		result.css = append(texts, inline...)
+		for _, text := range inline {
+			texts = append(texts, stylesheet{text: text})
+		}
+		result.css = texts
 		result.cssTime = time.Since(start)
 	}
 	if err != nil {

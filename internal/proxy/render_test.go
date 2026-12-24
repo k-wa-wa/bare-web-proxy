@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/chromedp/cdproto/cdp"
 	"github.com/chromedp/cdproto/css"
+	"github.com/chromedp/cdproto/emulation"
 	"github.com/chromedp/chromedp"
 )
 
@@ -27,6 +29,9 @@ func TestRenderPage(t *testing.T) {
 		"/late-blocked":  `<body style="display:none" onload="setTimeout(()=>fetch('/analytics.gif').catch(()=>document.body.style.display='block'),60)">original</body>`,
 		"/late-fetch":    `<body style="display:none" onload="setTimeout(()=>{fetch('/hang');document.body.style.display='block'},60)">loading</body>`,
 		"/blocked":       `<p>original</p><script>fetch("/analytics.gif").catch(()=>{})</script>`,
+		"/frames":        `<p>loading</p><script>fetch("/brief-text").then(r=>r.text()).then(t=>requestAnimationFrame(()=>requestAnimationFrame(()=>document.querySelector("p").textContent=t)))</script>`,
+		"/timer":         `<p>loading</p><script>fetch("/brief-text").then(r=>r.text()).then(t=>setTimeout(()=>document.querySelector("p").textContent=t,30))</script>`,
+		"/sequence":      `<p>loading</p><script>fetch("/brief-text").then(r=>r.text()).then(()=>fetch("/brief-text")).then(r=>r.text()).then(t=>document.querySelector("p").textContent=t)</script>`,
 		"/brief":         `<p>loading</p><script>fetch("/brief-text").then(r=>r.text()).then(t=>document.querySelector("p").textContent=t)</script>`,
 		"/failed-fetch":  `<p>loading</p><script>fetch("/broken").then(r=>r.text())</script>`,
 		"/fetched":       `<p>loading</p><script>const x=new XMLHttpRequest();x.open("GET","/text",false);x.send();document.querySelector("p").textContent=x.responseText</script>`,
@@ -122,6 +127,9 @@ func TestRenderPage(t *testing.T) {
 		{"/late-blocked", 200, "original", true},
 		{"/late-fetch", 200, "loading", false},
 		{"/blocked", 200, "original", true},
+		{"/frames", 200, "brief result", true},
+		{"/timer", 200, "brief result", true},
+		{"/sequence", 200, "brief result", true},
 		{"/brief", 200, "brief result", true},
 		{"/failed-fetch", 200, "loading", false},
 		{"/fetched", 200, "fetched", true},
@@ -210,8 +218,71 @@ func TestFetchStylesheets(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	ctx = cdp.WithExecutor(ctx, stylesheetExecutor{last: make(chan struct{})})
-	texts, err := fetchStylesheets(ctx, []cdp.StyleSheetID{"first", "missing", "last"})
-	if err == nil || err.Error() != "missing stylesheet" || !slices.Equal(texts, []string{"first", "", "last"}) {
+	texts, err := fetchStylesheets(ctx, []*css.StyleSheetHeader{{StyleSheetID: "first"}, {StyleSheetID: "missing"}, {StyleSheetID: "last", OwnerNode: 42}}, map[cdp.BackendNodeID]string{42: "print"})
+	if err == nil || err.Error() != "missing stylesheet" || !slices.Equal(texts, []stylesheet{{text: "first"}, {}, {text: "last", media: "print"}}) {
 		t.Fatalf("texts=%v err=%v", texts, err)
+	}
+}
+
+// 取得した CSS を再度ブラウザで適用し、画面用と印刷用の条件を確認する。
+func TestRenderedStylesheets(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		switch r.URL.Path {
+		case "/":
+			fmt.Fprint(w, `<link rel="stylesheet" media="print" href="/print.css">
+			<link rel="stylesheet" media="(min-width: 9000px)" href="/wide.css">
+			<style media="screen">nav{color:rgb(1, 2, 3)}</style>
+			<style media="print">nav{color:rgb(4, 5, 6)}</style>
+			<nav>navigation</nav><iframe src="/child"></iframe>`)
+		case "/child":
+			fmt.Fprint(w, `<style>nav{visibility:hidden}</style><p>child</p>`)
+		case "/print.css", "/wide.css":
+			time.Sleep(100 * time.Millisecond)
+			w.Header().Set("Content-Type", "text/css")
+			if r.URL.Path == "/print.css" {
+				fmt.Fprint(w, "nav{display:none}")
+			} else {
+				fmt.Fprint(w, "nav{opacity:0}")
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	allocator, stop := chromedp.NewExecAllocator(t.Context(), append(chromedp.DefaultExecAllocatorOptions[:], chromedp.NoSandbox)...)
+	defer stop()
+	tab, closeTab := chromedp.NewContext(allocator)
+	defer closeTab()
+	ctx, cancel := context.WithTimeout(tab, 10*time.Second)
+	defer cancel()
+	result, err := renderPage(ctx, server.URL+"/", defaultUserAgent, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := NewHandler(t.Context()).processHTML(result.html, server.URL+"/", result.css, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "visibility:hidden") {
+		t.Error("iframe stylesheet leaked")
+	}
+	view, closeView := chromedp.NewContext(ctx)
+	defer closeView()
+	if err := chromedp.Run(view, chromedp.Navigate("data:text/html;base64,"+base64.StdEncoding.EncodeToString([]byte(out)))); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ medium, want string }{
+		{"screen", "block visible 1 rgb(1, 2, 3)"},
+		{"print", "none visible 1 rgb(4, 5, 6)"},
+	} {
+		var got string
+		err := chromedp.Run(view, emulation.SetEmulatedMedia().WithMedia(tc.medium), chromedp.Evaluate(`(()=>{const s=getComputedStyle(document.querySelector("nav")); return [s.display,s.visibility,s.opacity,s.color].join(" ")})()`, &got))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.medium, got, tc.want)
+		}
 	}
 }

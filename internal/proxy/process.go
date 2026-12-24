@@ -29,7 +29,7 @@ var styleCloseRegex = regexp.MustCompile(`(?i)</style\b`)
 // (nav/header/footer/aside), class/style/data-* attributes, and HTML comments, since they
 // carry presentational/structural/metadata weight that isn't useful to an agent reading the
 // response as text.
-func (h *Handler) processHTML(rawHTML string, targetURL string, cssTexts []string, programMode bool) (string, error) {
+func (h *Handler) processHTML(rawHTML string, targetURL string, sheets []stylesheet, programMode bool) (string, error) {
 	doc, err := goquery.NewDocumentFromReader(strings.NewReader(rawHTML))
 	if err != nil {
 		return "", err
@@ -45,7 +45,7 @@ func (h *Handler) processHTML(rawHTML string, targetURL string, cssTexts []strin
 		stripPresentationalAttrs(doc)
 		removeComments(doc)
 	} else {
-		h.injectCSS(doc, cssTexts)
+		h.injectCSS(doc, sheets)
 		rewriteLinks(doc, targetURL)
 		h.injectToolbar(doc, targetURL)
 		modifiers.ModifyDocument(doc, targetURL)
@@ -108,15 +108,19 @@ func removeComments(doc *goquery.Document) {
 	}
 }
 
-func (h *Handler) injectCSS(doc *goquery.Document, cssTexts []string) {
+func (h *Handler) injectCSS(doc *goquery.Document, sheets []stylesheet) {
 	head := doc.Find("head")
-	for _, cssText := range cssTexts {
-		if cssText == "" {
+	for _, sheet := range sheets {
+		if sheet.text == "" {
 			continue
 		}
 		// XSS対策: CSS内の </style> をエスケープ
-		safe := styleCloseRegex.ReplaceAllString(cssText, `/* style closed */`)
-		head.AppendHtml(`<style data-proxy-style="original">` + "\n" + safe + "\n</style>")
+		safe := styleCloseRegex.ReplaceAllString(sheet.text, `/* style closed */`)
+		media := ""
+		if sheet.media != "" {
+			media = ` media="` + stdhtml.EscapeString(sheet.media) + `"`
+		}
+		head.AppendHtml(`<style data-proxy-style="original"` + media + `>` + "\n" + safe + "\n</style>")
 	}
 	head.AppendHtml(`<link rel="stylesheet" id="proxy-reader-style" href="` + h.assetURL("reader.css") + `" media="print">`)
 }

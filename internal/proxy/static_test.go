@@ -194,3 +194,13 @@ func TestDirectFailureIsPerURL(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectRejectsConditionalCSS(t *testing.T) {
+	news := strings.Replace(newsPage, "<link ", `<link media="print" `, 1)
+	wiki := strings.Replace(wikiArticle, "<style ", `<style media="screen" `, 1)
+	for op, raw := range map[string]string{"news": news, "minerva": wiki} {
+		if _, _, err := staticStyles(raw, op); err == nil {
+			t.Errorf("%s: accepted conditional stylesheet", op)
+		}
+	}
+}

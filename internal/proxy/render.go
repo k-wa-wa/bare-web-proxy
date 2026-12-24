@@ -58,10 +58,14 @@ var blockedURLPatterns = []*network.BlockPattern{
 
 const acceptLanguage = "ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7"
 
+type stylesheet struct {
+	text, media string
+}
+
 type renderResult struct {
 	route, responseURL  string
 	html                string
-	css                 []string
+	css                 []stylesheet
 	bytes               int64
 	status              int
 	headers             http.Header
@@ -93,7 +97,10 @@ type documentLoad struct {
 // 主文書の受信完了後に限り、スクリプトが解析を止めた場合の待機に上限を設ける。
 const scriptWait = 5 * time.Second
 
-func (d documentLoad) ready(requestsPending bool) bool {
+// 通信後の描画（60Hz で約3フレーム）と後続の fetch・XHR の開始を待つ。
+const renderQuietPeriod = 50 * time.Millisecond
+
+func (d documentLoad) ready(requestsSettled bool) bool {
 	if d.err != nil {
 		return true
 	}
@@ -103,16 +110,17 @@ func (d documentLoad) ready(requestsPending bool) bool {
 	if d.response.Status >= 400 || d.stoppedEarly {
 		return true
 	}
-	return (d.loaded && !requestsPending) || (!d.loadDeadline.IsZero() && !time.Now().Before(d.loadDeadline))
+	return (d.loaded && requestsSettled) || (!d.loadDeadline.IsZero() && !time.Now().Before(d.loadDeadline))
 }
 
 type documentSnapshot struct {
 	HTML   string `json:"html"`
 	URL    string `json:"url"`
 	loader cdp.LoaderID
+	media  map[cdp.BackendNodeID]string
 }
 
-func captureDocument(ctx context.Context) (documentSnapshot, error) {
+func captureDocument(ctx context.Context, program bool) (documentSnapshot, error) {
 	var snapshot documentSnapshot
 	err := chromedp.Run(ctx,
 		chromedp.WaitVisible("body", chromedp.ByQuery),
@@ -125,16 +133,29 @@ func captureDocument(ctx context.Context) (documentSnapshot, error) {
 			return err
 		}),
 	)
-	return snapshot, err
+	if err != nil || program {
+		return snapshot, err
+	}
+	// 同じ URL の CSS にも異なる条件を指定できるため、元の要素の ID で照合する。
+	var nodes []*cdp.Node
+	if err := chromedp.Run(ctx, chromedp.Nodes("link[media], style[media]", &nodes, chromedp.ByQueryAll, chromedp.AtLeast(0))); err != nil {
+		return snapshot, err
+	}
+	snapshot.media = make(map[cdp.BackendNodeID]string, len(nodes))
+	for _, node := range nodes {
+		snapshot.media[node.BackendNodeID] = node.AttributeValue("media")
+	}
+	return snapshot, nil
 }
 
 func renderPage(ctx context.Context, targetURL, userAgent string, program, reload bool) (renderResult, error) {
 	start := time.Now()
 	var mu sync.Mutex
-	var ids []cdp.StyleSheetID
+	var sheets []*css.StyleSheetHeader
 	var transferred int64
 	var noStore bool
 	inFlight := make(map[network.RequestID]bool)
+	var quietUntil time.Time
 	var mainFrame cdp.FrameID
 	var current documentLoad
 	var pending *documentLoad
@@ -176,17 +197,20 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		case *network.EventLoadingFinished:
 			transferred += int64(e.EncodedDataLength)
 			// HTML の取得中に完了した通信の結果は、まだ本文に反映されていないことがある。
+			if inFlight[e.RequestID] {
+				quietUntil = time.Now().Add(renderQuietPeriod)
+			}
 			finishRequest(e.RequestID, cancelCapture != nil)
 			if doc := documentFor(e.RequestID); doc != nil && !doc.domReady {
 				doc.loadDeadline = time.Now().Add(scriptWait)
 				notify()
 			}
 		case *css.EventStyleSheetAdded:
-			if !program {
-				ids = append(ids, e.Header.StyleSheetID)
+			if !program && mainFrame != "" && e.Header.FrameID == mainFrame {
+				sheets = append(sheets, e.Header)
 			}
 		case *css.EventStyleSheetRemoved:
-			ids = slices.DeleteFunc(ids, func(id cdp.StyleSheetID) bool { return id == e.StyleSheetID })
+			sheets = slices.DeleteFunc(sheets, func(h *css.StyleSheetHeader) bool { return h.StyleSheetID == e.StyleSheetID })
 		case *network.EventRequestWillBeSent:
 			if e.Type == network.ResourceTypeFetch || e.Type == network.ResourceTypeXHR {
 				inFlight[e.RequestID] = true
@@ -267,7 +291,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 				notify()
 			case "load":
 				current.loaded = true
-				// 短い fetch・XHR が終われば即座に進む。解析後の2秒の上限は延ばさない。
+				// 通信と描画を合わせて最長300ミリ秒待つ。解析後の2秒の上限は延ばさない。
 				if deadline := time.Now().Add(300 * time.Millisecond); deadline.Before(current.loadDeadline) {
 					current.loadDeadline = deadline
 				}
@@ -291,6 +315,8 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	err := chromedp.Run(ctx,
 		network.SetBlockedURLs().WithURLPatterns(blockedURLPatterns),
 		network.SetCacheDisabled(reload),
+		// バックグラウンドのタブでも requestAnimationFrame による更新を進める。
+		emulation.SetFocusEmulationEnabled(true),
 		emulation.SetUserAgentOverride(userAgent).WithAcceptLanguage(acceptLanguage).WithPlatform("Windows"),
 		hideWebDriver(),
 		chromedp.ActionFunc(func(ctx context.Context) error {
@@ -307,18 +333,24 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	if err != nil {
 		return result, err
 	}
-	var snapshot []cdp.StyleSheetID
+	var snapshot []*css.StyleSheetHeader
+	var media map[cdp.BackendNodeID]string
 	for {
 		mu.Lock()
 		doc := current
 		if pending != nil {
 			doc = *pending
 		}
-		if !doc.ready(len(inFlight) > 0) {
+		settled := len(inFlight) == 0 && !time.Now().Before(quietUntil)
+		if !doc.ready(settled) {
+			wake := doc.loadDeadline
+			if doc.loaded && len(inFlight) == 0 && quietUntil.Before(wake) {
+				wake = quietUntil
+			}
 			mu.Unlock()
 			var deadline <-chan time.Time
-			if !doc.loadDeadline.IsZero() && doc.response != nil {
-				deadline = time.After(time.Until(doc.loadDeadline))
+			if !wake.IsZero() && doc.response != nil {
+				deadline = time.After(time.Until(wake))
 			}
 			select {
 			case <-ctx.Done():
@@ -338,12 +370,12 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 			return result, nil
 		}
 
-		complete := doc.domReady && doc.loaded && !doc.stoppedEarly && len(inFlight) == 0
+		complete := doc.domReady && doc.loaded && !doc.stoppedEarly && settled
 		captureCtx, cancel := context.WithCancel(ctx)
 		cancelCapture = cancel
 		mu.Unlock()
 
-		pageData, err := captureDocument(captureCtx)
+		pageData, err := captureDocument(captureCtx, program)
 		mu.Lock()
 		interrupted := captureCtx.Err() != nil && ctx.Err() == nil
 		cancel()
@@ -365,7 +397,8 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 			return result, fmt.Errorf("document changed after navigation was aborted")
 		}
 		result.html = pageData.HTML
-		snapshot = slices.Clone(ids)
+		snapshot = slices.Clone(sheets)
+		media = pageData.media
 		result.bytes = transferred
 		if complete && len(inFlight) == 0 && !noStore && !doc.response.FromServiceWorker &&
 			pageData.loader == doc.loader && pageData.URL == doc.response.URL && samePage(targetURL, doc.response.URL) {
@@ -378,7 +411,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	result.route = "chrome"
 	result.renderTime = time.Since(start)
 	start = time.Now()
-	result.css, err = fetchStylesheets(cdp.WithExecutor(ctx, chromedp.FromContext(ctx).Target), snapshot)
+	result.css, err = fetchStylesheets(cdp.WithExecutor(ctx, chromedp.FromContext(ctx).Target), snapshot, media)
 	result.cssTime = time.Since(start)
 	if err != nil {
 		result.headers = nil
@@ -401,30 +434,31 @@ func hideWebDriver() chromedp.Action {
 }
 
 // 同時実行数を制限し、完了順にかかわらず CSS の適用順を維持する。
-func fetchStylesheets(ctx context.Context, ids []cdp.StyleSheetID) ([]string, error) {
-	texts := make([]string, len(ids))
-	if len(ids) == 0 {
+func fetchStylesheets(ctx context.Context, sheets []*css.StyleSheetHeader, media map[cdp.BackendNodeID]string) ([]stylesheet, error) {
+	texts := make([]stylesheet, len(sheets))
+	if len(sheets) == 0 {
 		return texts, nil
 	}
 	var wg sync.WaitGroup
 	jobs := make(chan int)
-	errs := make([]error, len(ids))
+	errs := make([]error, len(sheets))
 
-	for range min(4, len(ids)) {
+	for range min(4, len(sheets)) {
 		wg.Go(func() {
 			for i := range jobs {
-				texts[i], errs[i] = css.GetStyleSheetText(ids[i]).Do(ctx)
+				texts[i].text, errs[i] = css.GetStyleSheetText(sheets[i].StyleSheetID).Do(ctx)
+				texts[i].media = media[sheets[i].OwnerNode]
 			}
 		})
 	}
-	for i := range ids {
+	for i := range sheets {
 		jobs <- i
 	}
 	close(jobs)
 	wg.Wait()
 	for i, err := range errs {
 		if err != nil {
-			slog.Warn("stylesheet retrieval incomplete", "id", ids[i], "error", err)
+			slog.Warn("stylesheet retrieval incomplete", "id", sheets[i].StyleSheetID, "error", err)
 			return texts, err
 		}
 	}

@@ -3,6 +3,8 @@ package proxy
 import (
 	"strings"
 	"testing"
+
+	"github.com/PuerkitoBio/goquery"
 )
 
 const sampleHTML = `<html><head></head><body>
@@ -128,7 +130,7 @@ func TestProcessHTMLDefaultModeKeepsPresentationalAttrsAndComments(t *testing.T)
 
 func TestProcessHTMLDefaultModeInjectsCSS(t *testing.T) {
 	h := &Handler{}
-	out, err := h.processHTML(sampleHTML, "https://example.com/", []string{"body { color: red; }"}, false)
+	out, err := h.processHTML(sampleHTML, "https://example.com/", []stylesheet{{text: "body { color: red; }"}}, false)
 	if err != nil {
 		t.Fatalf("processHTML() error = %v", err)
 	}
@@ -143,7 +145,7 @@ func TestProcessHTMLDefaultModeInjectsCSS(t *testing.T) {
 
 func TestProcessHTMLProgramModeSkipsCSS(t *testing.T) {
 	h := &Handler{}
-	out, err := h.processHTML(sampleHTML, "https://example.com/", []string{"body { color: red; }"}, true)
+	out, err := h.processHTML(sampleHTML, "https://example.com/", []stylesheet{{text: "body { color: red; }"}}, true)
 	if err != nil {
 		t.Fatalf("processHTML() error = %v", err)
 	}
@@ -193,5 +195,22 @@ func TestBaseAndObjectFallback(t *testing.T) {
 	prog, err := h.processHTML(raw, "https://example.org/base/page", nil, true)
 	if err != nil || !strings.Contains(prog, `href="x"`) || !strings.Contains(prog, "FALLBACK") {
 		t.Fatal(err, prog)
+	}
+}
+
+func TestStyleMediaAttribute(t *testing.T) {
+	const condition = `screen and (width > 600px), "quoted" data-extra="value`
+	h := &Handler{}
+	out, err := h.processHTML(sampleHTML, "https://example.com/", []stylesheet{{text: "nav{display:none}", media: condition}}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := goquery.NewDocumentFromReader(strings.NewReader(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	style := doc.Find("style[data-proxy-style=original]")
+	if got, _ := style.Attr("media"); got != condition || style.Is("[data-extra]") {
+		t.Errorf("media=%q", got)
 	}
 }
