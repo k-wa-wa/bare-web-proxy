@@ -164,6 +164,9 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	start := time.Now()
 	var mu sync.Mutex
 	var sheets []*css.StyleSheetHeader
+	var importCount int
+	var importChars float64
+	var importLimitHit bool
 	redirects := make(map[string]string)
 	responses := make(map[string]network.RequestID)
 	var transferred int64
@@ -221,6 +224,17 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 			}
 		case *css.EventStyleSheetAdded:
 			if !program && mainFrame != "" && e.Header.FrameID == mainFrame {
+				// 同じ参照が分岐ごとに通知される。展開できない量の CSS は
+				// 本文を Chrome から取り寄せる前に除外する。Length は文字数である。
+				if importedSheet(e.Header) {
+					if importCount >= maxCSSBundles*maxImportRules || importChars+e.Header.Length > maxCSSInput {
+						importLimitHit = true
+						noStore = true
+						return
+					}
+					importCount++
+					importChars += e.Header.Length
+				}
 				sheets = append(sheets, e.Header)
 			}
 		case *css.EventStyleSheetRemoved:
@@ -418,6 +432,9 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 			return result, fmt.Errorf("document changed after navigation was aborted")
 		}
 		result.html = pageData.HTML
+		if importLimitHit {
+			slog.Warn("stylesheet import capture limit exceeded", "accepted", importCount)
+		}
 		snapshot = slices.Clone(sheets)
 		document = pageData
 		sources = cssSources{redirects: maps.Clone(redirects), responses: maps.Clone(responses)}

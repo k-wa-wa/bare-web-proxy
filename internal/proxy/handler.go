@@ -109,6 +109,9 @@ func (h *Handler) HandleProxy(w http.ResponseWriter, r *http.Request) {
 
 	result, direct := h.static.try(ctx, targetURL, userAgent, programMode, reload)
 	if !direct {
+		if result.route == "direct" {
+			w.Header().Set("Server-Timing", fmt.Sprintf("direct-attempt;dur=%d", result.renderTime.Milliseconds()))
+		}
 		tab, cancel := chromedp.NewContext(ctx, chromedp.WithNewBrowserContext())
 		defer cancel()
 		result, err = renderPage(tab, targetURL, userAgent, programMode, reload)
@@ -134,7 +137,11 @@ func (h *Handler) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	w.Header().Set("Server-Timing", fmt.Sprintf("%s;dur=%d, css;dur=%d, html;dur=%d", result.route, result.renderTime.Milliseconds(), result.cssTime.Milliseconds(), time.Since(processStart).Milliseconds()))
+	timing := fmt.Sprintf("%s;dur=%d, css;dur=%d, html;dur=%d", result.route, result.renderTime.Milliseconds(), result.cssTime.Milliseconds(), time.Since(processStart).Milliseconds())
+	if attempt := w.Header().Get("Server-Timing"); attempt != "" {
+		timing += ", " + attempt
+	}
+	w.Header().Set("Server-Timing", timing)
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; font-src data:")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-DNS-Prefetch-Control", "off")
@@ -159,7 +166,7 @@ func (h *Handler) HandleProxy(w http.ResponseWriter, r *http.Request) {
 func parseTargetURL(r *http.Request) (string, error) {
 	target := r.URL.Query().Get("url")
 	if target == "" {
-		target = resolveTargetURL(r.URL.Query().Get("q"))
+		target = resolveTargetURL(r.URL.Query().Get("q"), renderUserAgent(r, isProgramMode(r)))
 	}
 	if target == "" {
 		return "", fmt.Errorf("'url' or 'q' parameter is required")

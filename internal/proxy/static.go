@@ -26,6 +26,9 @@ import (
 const newsOrigin = "https://news.ycombinator.com"
 const wikiOrigin = "https://ja.wikipedia.org"
 
+const directHeaderWait = 600 * time.Millisecond
+const directTimeoutPause = 30 * time.Second
+
 var (
 	wikiCSS = regexp.MustCompile(`^/w/load\.php\?lang=ja&modules=[a-zA-Z0-9_.,%-]+&only=styles&skin=minerva$`)
 	newsCSS = regexp.MustCompile(`^news\.css\?[a-zA-Z0-9]+$`)
@@ -83,8 +86,23 @@ func (f *staticFetcher) get(ctx context.Context, target, ua, kind string, limit 
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept-Language", acceptLanguage)
+	// DNS・接続も含めて主文書の応答開始だけを短く待つ。本文と CSS は全体の期限まで待てる。
+	var headerTimer *time.Timer
+	if kind == "text/html" {
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		headerTimer = time.AfterFunc(directHeaderWait, func() { cancel(context.DeadlineExceeded) })
+		req = req.WithContext(ctx)
+	}
 	resp, err := f.client.Do(req)
+	if headerTimer != nil {
+		headerTimer.Stop()
+	}
 	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return "", nil, 0, cause
+		}
 		return "", nil, 0, err
 	}
 	defer resp.Body.Close()
@@ -97,6 +115,9 @@ func (f *staticFetcher) get(ctx context.Context, target, ua, kind string, limit 
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
+		if cause := context.Cause(ctx); cause != nil {
+			return "", nil, 0, cause
+		}
 		return "", nil, 0, err
 	}
 	if len(data) == 0 || int64(len(data)) > limit || !utf8.Valid(data) {
@@ -195,16 +216,18 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 		return renderResult{}, false
 	}
 	key := sha256.Sum256([]byte(target))
+	hostKey := sha256.Sum256([]byte("host:" + op))
 	f.mu.Lock()
 	// 休止中の再読み込みも Chrome で最新の文書を取得する。
-	skip := time.Now().Before(f.retryAfter[key])
+	now := time.Now()
+	skip := now.Before(f.retryAfter[key]) || now.Before(f.retryAfter[hostKey])
 	f.mu.Unlock()
 	if skip {
 		return renderResult{}, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	start := time.Now()
+	attemptStart := time.Now()
 	raw, headers, status, err := f.get(ctx, target, ua, "text/html", 2<<20)
 	result := renderResult{route: "direct", responseURL: target, html: raw, status: status, headers: headers}
 	// 直接取得だけが拒否されることがある。認証要求や再試行の制限があれば再取得しない。
@@ -217,9 +240,9 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 	if err == nil {
 		paths, inline, err = staticStyles(raw, op)
 	}
-	result.renderTime = time.Since(start)
+	result.renderTime = time.Since(attemptStart)
 	if err == nil && !program {
-		start = time.Now()
+		start := time.Now()
 		var wg sync.WaitGroup
 		texts := make([]stylesheet, len(paths), len(paths)+len(inline))
 		errs := make([]error, len(paths))
@@ -238,6 +261,12 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 		if ctx.Err() == context.Canceled {
 			return renderResult{}, false
 		}
+		attempt := renderResult{route: "direct", renderTime: time.Since(attemptStart)}
+		// 応答の遅いホストでは別記事でも二重取得を避ける。形式の不一致は URL ごとに扱う。
+		pause := 5 * time.Minute
+		if errors.Is(err, context.DeadlineExceeded) {
+			key, pause = hostKey, directTimeoutPause
+		}
 		slog.Warn("direct fetch unavailable", "template", op, "error", err)
 		f.mu.Lock()
 		// 満杯なら最も古い記録を外し、新たに失敗した記事の二重取得を抑える。
@@ -251,9 +280,9 @@ func (f *staticFetcher) try(ctx context.Context, target, ua string, program, rel
 			}
 			delete(f.retryAfter, oldest)
 		}
-		f.retryAfter[key] = time.Now().Add(5 * time.Minute)
+		f.retryAfter[key] = time.Now().Add(pause)
 		f.mu.Unlock()
-		return renderResult{}, false
+		return attempt, false
 	}
 	return result, true
 }

@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -203,4 +204,81 @@ func TestDirectRejectsConditionalCSS(t *testing.T) {
 			t.Errorf("%s: accepted conditional stylesheet", op)
 		}
 	}
+}
+
+func TestSchemalessDirect(t *testing.T) {
+	for _, tc := range []struct{ query, ua, want string }{
+		{"news.ycombinator.com", "Mobile", newsOrigin},
+		{"news.ycombinator.com/news", "Desktop", newsOrigin + "/news"},
+		{"ja.wikipedia.org/wiki/Python", "Mobile", wikiOrigin + "/wiki/Python"},
+		{"ja.wikipedia.org/wiki/Python", "Desktop", "http://ja.wikipedia.org/wiki/Python"},
+		{"news.ycombinator.com/login", "Mobile", "http://news.ycombinator.com/login"},
+		{"news.ycombinator.com.invalid", "Mobile", "http://news.ycombinator.com.invalid"},
+		{"http://news.ycombinator.com", "Mobile", "http://news.ycombinator.com"},
+	} {
+		req := httptest.NewRequest("GET", "/proxy?q="+tc.query, nil)
+		req.Header.Set("User-Agent", tc.ua)
+		got, err := parseTargetURL(req)
+		if err != nil || got != tc.want {
+			t.Errorf("%q: got %q, want %q, err=%v", tc.query, got, tc.want, err)
+		}
+	}
+}
+
+func TestDirectHeaderTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := NewHandler(t.Context())
+		calls := 0
+		h.static.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			body := wikiArticle
+			if r.URL.Host == "news.ycombinator.com" {
+				body = newsPage
+			}
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html; charset=utf-8"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		try := func(target string) (renderResult, bool) {
+			return h.static.try(t.Context(), target, "Mobile", true, true)
+		}
+		first, ok := try(wikiOrigin + "/wiki/Go")
+		if ok || first.route != "direct" || first.renderTime != directHeaderWait || first.renderTime >= time.Second {
+			t.Fatalf("timeout: direct=%v result=%+v", ok, first)
+		}
+		if next, ok := try(wikiOrigin + "/wiki/Python"); ok || next.route != "" || calls != 1 {
+			t.Fatal("別記事の再読み込みで休止中のホストに再接続した")
+		}
+		if _, ok := try(newsOrigin); !ok {
+			t.Fatal("無関係なホストまで休止した")
+		}
+		time.Sleep(directTimeoutPause)
+		if _, ok := try(wikiOrigin + "/wiki/Go"); !ok || calls != 3 {
+			t.Fatal("休止終了後も直接取得できない")
+		}
+	})
+}
+
+func TestDirectBodyAfterHeaderDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		h := NewHandler(t.Context())
+		h.static.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			reader, writer := io.Pipe()
+			go func() {
+				defer writer.Close()
+				time.Sleep(directHeaderWait + time.Millisecond)
+				if err := r.Context().Err(); err != nil {
+					writer.CloseWithError(err)
+					return
+				}
+				io.WriteString(writer, newsPage)
+			}()
+			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/html; charset=utf-8"}}, Body: reader}, nil
+		})
+		if _, ok := h.static.try(t.Context(), newsOrigin, "Mobile", true, false); !ok {
+			t.Fatal("応答開始の期限で本文の読み込みまで中断した")
+		}
+	})
 }

@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -53,6 +54,7 @@ func TestStylesheetCascade(t *testing.T) {
 		{"aliased-fragment", `<style>@import "/css/red.css#one"; @import "/blue.css#two" print;</style>`, red, blue, false},
 		{"query", `<style>@import "  /red.css?q=日本 語'#one  ";</style>`, red, red, false},
 		{"invalid", `<style>@import "http://[bad/"; @import "/red.css" print; @media screen{nav{color:blue}}</style>`, blue, red, true},
+		{"oversized-import", `<style>@import "/large.css";nav{color:red}</style><style media="print">nav{color:blue}</style>`, red, blue, true},
 		{"missing", `<style>@import "/missing.css"; @import "/red.css" print; @media screen{nav{color:blue}}</style>`, blue, red, true},
 	}
 	mux := http.NewServeMux()
@@ -68,6 +70,8 @@ func TestStylesheetCascade(t *testing.T) {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/css")
 		switch r.URL.Path {
+		case "/large.css":
+			fmt.Fprint(w, strings.Repeat(" ", maxCSSInput)+"nav{color:green!important}")
 		case "/slow.css":
 			time.Sleep(100 * time.Millisecond)
 			fmt.Fprint(w, "nav{color:blue}")
@@ -128,5 +132,118 @@ func TestStylesheetCascade(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestImportLimits(t *testing.T) {
+	const base = "https://example.org/"
+	const root = `@import "a.css";nav{color:red}`
+	for _, tc := range []struct {
+		name, child string
+	}{
+		{"large", strings.Repeat(" ", maxCSSInput)},
+		{"deep", "nav{width:" + strings.Repeat("calc(", maxCSSNesting+1) + "0" + strings.Repeat(")", maxCSSNesting+1) + "}"},
+		{"repeated", strings.Repeat(`@import "b.css" screen;`, maxImportRules)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := func(key string) (string, bool) { return tc.child, key == base+"a.css" }
+			var budget cssBudget
+			got, err := budget.bundle(t.Context(), cssSources{}, root, base, lookup)
+			if !errors.Is(err, errCSSLimit) || !strings.Contains(got, "color:red") || strings.Contains(got, "@import") {
+				t.Fatalf("output=%q err=%v", got, err)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name   string
+		budget cssBudget
+	}{
+		{"input", cssBudget{input: maxCSSInput - 1}},
+		{"output", cssBudget{output: maxCSSOutput - 1}},
+		{"builds", cssBudget{builds: maxCSSBundles}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := tc.budget.bundle(t.Context(), cssSources{}, root, base, func(string) (string, bool) { return "p{color:blue}", true })
+			if !errors.Is(err, errCSSLimit) || got != "" {
+				t.Fatalf("output=%q err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestImportChain(t *testing.T) {
+	for _, count := range []int{1, 2} {
+		t.Run(fmt.Sprint(count), func(t *testing.T) {
+			var calls int
+			lookup := func(key string) (string, bool) {
+				calls++
+				if calls > maxImportRules {
+					return "", false
+				}
+				body := fmt.Sprintf(`@import "%d.css" screen;`, calls)
+				if count == 2 {
+					body += fmt.Sprintf(`@import "%d.css" print;`, calls)
+				}
+				return body, true
+			}
+			var budget cssBudget
+			_, err := budget.bundle(t.Context(), cssSources{}, `@import "0.css";`, "https://example.org/", lookup)
+			if !errors.Is(err, errCSSLimit) || calls > maxImportRules {
+				t.Fatalf("calls=%d err=%v", calls, err)
+			}
+		})
+	}
+}
+
+func TestCircularImport(t *testing.T) {
+	files := map[string]string{
+		"https://example.org/a.css": `@import "b.css";nav{color:red}`,
+		"https://example.org/b.css": `@import "a.css";p{color:blue}`,
+	}
+	var budget cssBudget
+	got, err := budget.bundle(t.Context(), cssSources{}, `@import "a.css";`, "https://example.org/", func(key string) (string, bool) {
+		body, ok := files[key]
+		return body, ok
+	})
+	if err != nil || strings.Count(got, "color:red") != 1 || strings.Count(got, "color:blue") != 1 || strings.Contains(got, "@import") {
+		t.Fatalf("output=%q err=%v", got, err)
+	}
+}
+
+func TestImportCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	started, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	done := make(chan error, 1)
+	go func() {
+		var budget cssBudget
+		_, err := budget.bundle(ctx, cssSources{}, `@import "a.css";`, "https://example.org/", func(string) (string, bool) {
+			close(started)
+			<-release
+			return "", false
+		})
+		done <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("展開が開始されない")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("展開の中断待ちで応答が止まった")
+	}
+	// 終了処理中に別の展開を始めず、待機中のリクエストの期限も守る。
+	wait, stop := context.WithTimeout(t.Context(), 20*time.Millisecond)
+	defer stop()
+	var budget cssBudget
+	if _, err := budget.bundle(wait, cssSources{}, "nav{color:red}", "", nil); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err=%v", err)
 	}
 }
