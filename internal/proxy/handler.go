@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -41,6 +42,7 @@ type errorResponse struct {
 type Handler struct {
 	allocatorContext context.Context
 	assetMap         map[string]assetEntry
+	static           staticFetcher
 }
 
 // NewHandler creates a new Handler with the given remote allocator context.
@@ -48,6 +50,7 @@ func NewHandler(allocatorContext context.Context) *Handler {
 	return &Handler{
 		allocatorContext: allocatorContext,
 		assetMap:         buildAssetMap(),
+		static:           staticFetcher{client: newStaticClient(), retryAfter: make(map[[32]byte]time.Time)},
 	}
 }
 
@@ -76,6 +79,8 @@ func (h *Handler) HandleHealthz(w http.ResponseWriter, r *http.Request) {
 // {"error": "...", "reason": "..."} (see the reason* constants) with an appropriate 4xx/5xx
 // status code, so callers never mistake a failure for a successful fetch.
 func (h *Handler) HandleProxy(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Vary", "X-Program-Mode, User-Agent, Accept-Encoding, Cookie, Authorization")
 	programMode := isProgramMode(r)
 
 	targetURL, err := parseTargetURL(r)
@@ -94,14 +99,23 @@ func (h *Handler) HandleProxy(w http.ResponseWriter, r *http.Request) {
 
 	startTime := time.Now()
 
-	ctx, ctxCancel := chromedp.NewContext(h.allocatorContext)
-	defer ctxCancel()
-	ctx, timeCancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, timeCancel := context.WithTimeout(h.allocatorContext, 30*time.Second)
 	defer timeCancel()
-
+	stop := context.AfterFunc(r.Context(), timeCancel)
+	defer stop()
 	userAgent := renderUserAgent(r, programMode)
+	control := strings.ToLower(r.Header.Get("Cache-Control"))
+	reload := strings.Contains(control, "no-cache") || strings.Contains(control, "max-age=0") || strings.Contains(r.Header.Get("Pragma"), "no-cache")
 
-	rawHTML, cssTexts, totalNetworkBytes, upstreamStatus, err := renderPage(ctx, targetURL, userAgent)
+	result, direct := h.static.try(ctx, targetURL, userAgent, programMode, reload)
+	if !direct {
+		if result.route == "direct" {
+			w.Header().Set("Server-Timing", fmt.Sprintf("direct-attempt;dur=%d", result.renderTime.Milliseconds()))
+		}
+		tab, cancel := chromedp.NewContext(ctx, chromedp.WithNewBrowserContext())
+		defer cancel()
+		result, err = renderPage(tab, targetURL, userAgent, programMode, reload)
+	}
 	if err != nil {
 		reason, statusCode, message := classifyRenderError(err)
 		slog.Error("chrome render failed", slog.String("url", targetURL), slog.String("reason", reason), slog.Any("error", err))
@@ -109,40 +123,59 @@ func (h *Handler) HandleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if upstreamStatus >= 400 {
+	if upstreamStatus := result.status; upstreamStatus >= 400 {
 		slog.Warn("target site returned an error status", slog.String("url", targetURL), slog.Int("status", upstreamStatus))
 		writeJSONError(w, http.StatusBadGateway, reasonRenderBlocked, fmt.Sprintf("target site responded with status %d", upstreamStatus), upstreamStatus)
 		return
 	}
 
-	processedHTML, err := h.processHTML(rawHTML, targetURL, cssTexts, programMode)
+	processStart := time.Now()
+	processedHTML, err := h.processHTML(result.html, targetURL, result.css, programMode)
 	if err != nil {
 		slog.Error("html processing failed", slog.String("url", targetURL), slog.Any("error", err))
 		writeJSONError(w, http.StatusInternalServerError, reasonProcessingFailed, "html processing error", 0)
 		return
 	}
 
+	timing := fmt.Sprintf("%s;dur=%d, css;dur=%d, html;dur=%d", result.route, result.renderTime.Milliseconds(), result.cssTime.Milliseconds(), time.Since(processStart).Milliseconds())
+	if attempt := w.Header().Get("Server-Timing"); attempt != "" {
+		timing += ", " + attempt
+	}
+	w.Header().Set("Server-Timing", timing)
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; base-uri 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src data:; font-src data:")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("X-DNS-Prefetch-Control", "off")
+	if result.status == 200 {
+		if ttl := pageCacheSeconds(r, result.responseURL, result.headers); ttl > 0 {
+			w.Header().Set("Cache-Control", fmt.Sprintf("private, max-age=%d", ttl))
+		}
+	}
 	finalSize, isGzip, err := compressAndWrite(w, r, processedHTML)
 	if err != nil {
 		slog.Error("write failed", slog.String("url", targetURL), slog.Any("error", err))
 		return
 	}
 
-	origSize := int(totalNetworkBytes)
+	origSize := int(result.bytes)
 	if origSize == 0 {
-		origSize = len(rawHTML)
+		origSize = len(result.html)
 	}
 	go logCompression(targetURL, origSize, finalSize, isGzip, startTime)
 }
 
 func parseTargetURL(r *http.Request) (string, error) {
-	if u := r.URL.Query().Get("url"); u != "" {
-		return u, nil
+	target := r.URL.Query().Get("url")
+	if target == "" {
+		target = resolveTargetURL(r.URL.Query().Get("q"), renderUserAgent(r, isProgramMode(r)))
 	}
-	if q := r.URL.Query().Get("q"); q != "" {
-		return resolveTargetURL(q), nil
+	if target == "" {
+		return "", fmt.Errorf("'url' or 'q' parameter is required")
 	}
-	return "", fmt.Errorf("'url' or 'q' parameter is required")
+	u, err := url.Parse(target)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", fmt.Errorf("invalid target URL")
+	}
+	return target, nil
 }
 
 // renderUserAgent returns the User-Agent that headless Chrome presents to the target site.
