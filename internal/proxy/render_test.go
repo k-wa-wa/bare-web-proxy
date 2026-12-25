@@ -218,7 +218,7 @@ func TestFetchStylesheets(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	ctx = cdp.WithExecutor(ctx, stylesheetExecutor{last: make(chan struct{})})
-	texts, err := fetchStylesheets(ctx, []*css.StyleSheetHeader{{StyleSheetID: "first"}, {StyleSheetID: "missing"}, {StyleSheetID: "last", OwnerNode: 42}}, map[cdp.BackendNodeID]string{42: "print"})
+	texts, err := fetchStylesheets(ctx, []*css.StyleSheetHeader{{StyleSheetID: "first"}, {StyleSheetID: "missing"}, {StyleSheetID: "last", OwnerNode: 42}}, map[cdp.BackendNodeID]stylesheetOwner{42: {media: "print"}})
 	if err == nil || err.Error() != "missing stylesheet" || !slices.Equal(texts, []stylesheet{{text: "first"}, {}, {text: "last", media: "print"}}) {
 		t.Fatalf("texts=%v err=%v", texts, err)
 	}

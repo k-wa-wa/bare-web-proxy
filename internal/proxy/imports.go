@@ -1,40 +1,111 @@
 package proxy
 
 import (
+	"cmp"
+	"context"
 	"errors"
-	"net/url"
 	"regexp"
+	"slices"
+	"strings"
 	"sync/atomic"
 
 	"github.com/chromedp/cdproto/css"
+	"github.com/chromedp/cdproto/network"
 	"github.com/evanw/esbuild/pkg/api"
+	"github.com/nlnwa/whatwg-url/url"
 )
 
 var importRule = regexp.MustCompile(`(?i)@import\b`)
 
+type cssSources struct {
+	redirects map[string]string
+	responses map[string]network.RequestID
+}
+
+func (s cssSources) resolve(base, ref string) (string, error) {
+	// 空白、ホスト名、クエリの符号化などをブラウザの URL 規則に合わせる。
+	target, err := url.ParseRef(base, ref)
+	if err != nil {
+		return "", err
+	}
+	// CSS の SourceURL と異なり、通信・転送の URL にはフラグメントがない。
+	key := target.Href(true)
+	for range len(s.redirects) {
+		next, ok := s.redirects[key]
+		if !ok {
+			break
+		}
+		key = next
+	}
+	return key, nil
+}
+
 // @import 先には所有要素がない。独立した style として出力すると、親の
 // media と @import の条件が外れるため、読み込み元の規則の位置に組み込む。
-func inlineImports(headers []*css.StyleSheetHeader, sheets []stylesheet, baseURI string, redirects map[string]string) ([]stylesheet, error) {
+func inlineImports(ctx context.Context, headers []*css.StyleSheetHeader, sheets []stylesheet, doc documentSnapshot, sources cssSources) ([]stylesheet, error) {
 	imported := make(map[string]string)
+	aliased := make(map[string]bool)
 	var roots []int
 	for i, h := range headers {
 		if h.OwnerNode == 0 && !h.IsConstructed && h.Origin == css.StyleSheetOriginRegular {
-			imported[h.SourceURL] = sheets[i].text
+			if h.HasSourceURL {
+				aliased[sheets[i].text] = true
+			} else {
+				key, _, _ := strings.Cut(h.SourceURL, "#")
+				imported[key] = sheets[i].text
+			}
 		} else {
 			roots = append(roots, i)
 		}
 	}
+	// sourceURL コメントは開発者ツール用の別名であり、実際の URL とは限らない。
+	// 同じ主フレームで受信済みの応答と本文が一致するときだけ対応付ける。
+	lookup := func(key string) (string, bool) {
+		text, ok := imported[key]
+		if ok || len(aliased) == 0 {
+			return text, ok
+		}
+		id, ok := sources.responses[key]
+		if !ok {
+			return "", false
+		}
+		body, err := network.GetResponseBody(id).Do(ctx)
+		if err != nil || !aliased[string(body)] {
+			return "", false
+		}
+		return string(body), true
+	}
+
+	// CSS イベントの到着順は一定でない。所有要素の文書順を優先する。
+	order := func(i int) int {
+		if owner, ok := doc.owners[headers[i].OwnerNode]; ok {
+			return owner.order
+		}
+		return len(doc.owners)
+	}
+	slices.SortStableFunc(roots, func(i, j int) int { return cmp.Compare(order(i), order(j)) })
+
 	var incomplete error
 	result := make([]stylesheet, 0, len(roots))
 	for _, i := range roots {
 		sheet := sheets[i]
 		if importRule.MatchString(sheet.text) {
-			base := headers[i].SourceURL
-			if headers[i].IsInline {
-				base = baseURI
+			h := headers[i]
+			base := h.SourceURL
+			// スクリプトが作成した style では IsInline が false になる。
+			owner := doc.owners[h.OwnerNode]
+			if h.IsInline || base == "" || h.HasSourceURL {
+				base = doc.BaseURI
+				if owner.href != "" {
+					var err error
+					base, err = sources.resolve(base, owner.href)
+					if err != nil {
+						incomplete = errors.New("invalid stylesheet base URL")
+					}
+				}
 			}
 			var err error
-			sheet.text, err = bundleCSS(sheet.text, base, imported, redirects)
+			sheet.text, err = sources.bundleCSS(sheet.text, base, lookup)
 			if err != nil {
 				incomplete = err
 			}
@@ -46,7 +117,7 @@ func inlineImports(headers []*css.StyleSheetHeader, sheets []stylesheet, baseURI
 
 // esbuild が扱う入力を Chrome が取得済みの CSS に限定する。
 // URL の再取得やディスク上のファイル解決は行わない。
-func bundleCSS(text, base string, imported, redirects map[string]string) (string, error) {
+func (s cssSources) bundleCSS(text, base string, lookup func(string) (string, bool)) (string, error) {
 	var missing atomic.Bool
 	plugin := api.Plugin{Name: "captured-css", Setup: func(build api.PluginBuild) {
 		build.OnResolve(api.OnResolveOptions{Filter: ".*"}, func(args api.OnResolveArgs) (api.OnResolveResult, error) {
@@ -58,30 +129,15 @@ func bundleCSS(text, base string, imported, redirects map[string]string) (string
 			if args.Namespace == "captured" {
 				parent = args.Importer
 			}
-			u, err := url.Parse(parent)
+			key, err := s.resolve(parent, args.Path)
 			if err != nil {
-				return api.OnResolveResult{}, err
-			}
-			target, err := u.Parse(args.Path)
-			if err != nil {
-				return api.OnResolveResult{}, err
-			}
-			key := target.String()
-			// Chrome が報告する CSS の URL は転送後のものとなる。
-			for range len(redirects) {
-				next, ok := redirects[key]
-				if !ok {
-					break
-				}
-				key = next
-			}
-			if key == "" {
-				return api.OnResolveResult{}, errors.New("empty stylesheet URL")
+				// 絶対 URL にならない参照も未取得として扱い、他の規則を残す。
+				key = "invalid"
 			}
 			return api.OnResolveResult{Path: key, Namespace: "captured"}, nil
 		})
 		build.OnLoad(api.OnLoadOptions{Filter: ".*", Namespace: "captured"}, func(args api.OnLoadArgs) (api.OnLoadResult, error) {
-			body, ok := imported[args.Path]
+			body, ok := lookup(args.Path)
 			if !ok {
 				// 未取得の規則だけを空にし、残りの CSS を保ちつつ保存を禁止する。
 				missing.Store(true)

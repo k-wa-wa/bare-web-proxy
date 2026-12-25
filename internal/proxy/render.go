@@ -114,12 +114,18 @@ func (d documentLoad) ready(requestsSettled bool) bool {
 	return (d.loaded && requestsSettled) || (!d.loadDeadline.IsZero() && !time.Now().Before(d.loadDeadline))
 }
 
+type stylesheetOwner struct {
+	order int
+	href  string
+	media string
+}
+
 type documentSnapshot struct {
 	HTML    string `json:"html"`
 	URL     string `json:"url"`
 	BaseURI string `json:"baseURI"`
 	loader  cdp.LoaderID
-	media   map[cdp.BackendNodeID]string
+	owners  map[cdp.BackendNodeID]stylesheetOwner
 }
 
 func captureDocument(ctx context.Context, program bool) (documentSnapshot, error) {
@@ -140,12 +146,16 @@ func captureDocument(ctx context.Context, program bool) (documentSnapshot, error
 	}
 	// 同じ URL の CSS にも異なる条件を指定できるため、元の要素の ID で照合する。
 	var nodes []*cdp.Node
-	if err := chromedp.Run(ctx, chromedp.Nodes("link[media], style[media]", &nodes, chromedp.ByQueryAll, chromedp.AtLeast(0))); err != nil {
+	if err := chromedp.Run(ctx, chromedp.Nodes("link[rel~=stylesheet i], style", &nodes, chromedp.ByQueryAll, chromedp.AtLeast(0))); err != nil {
 		return snapshot, err
 	}
-	snapshot.media = make(map[cdp.BackendNodeID]string, len(nodes))
-	for _, node := range nodes {
-		snapshot.media[node.BackendNodeID] = node.AttributeValue("media")
+	snapshot.owners = make(map[cdp.BackendNodeID]stylesheetOwner, len(nodes))
+	for i, node := range nodes {
+		owner := stylesheetOwner{order: i, media: node.AttributeValue("media")}
+		if node.LocalName == "link" {
+			owner.href = node.AttributeValue("href")
+		}
+		snapshot.owners[node.BackendNodeID] = owner
 	}
 	return snapshot, nil
 }
@@ -155,6 +165,7 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	var mu sync.Mutex
 	var sheets []*css.StyleSheetHeader
 	redirects := make(map[string]string)
+	responses := make(map[string]network.RequestID)
 	var transferred int64
 	var noStore bool
 	inFlight := make(map[network.RequestID]bool)
@@ -245,6 +256,9 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 				noStore = true
 			}
 		case *network.EventResponseReceived:
+			if !program && e.FrameID == mainFrame && e.Type == network.ResourceTypeStylesheet && e.Response != nil {
+				responses[e.Response.URL] = e.RequestID
+			}
 			doc := documentFor(e.RequestID)
 			if e.Type == network.ResourceTypeDocument && doc != nil && e.LoaderID == doc.loader {
 				doc.response = e.Response
@@ -340,9 +354,8 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		return result, err
 	}
 	var snapshot []*css.StyleSheetHeader
-	var cssRedirects map[string]string
-	var baseURI string
-	var media map[cdp.BackendNodeID]string
+	var document documentSnapshot
+	var sources cssSources
 	for {
 		mu.Lock()
 		doc := current
@@ -406,9 +419,8 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 		}
 		result.html = pageData.HTML
 		snapshot = slices.Clone(sheets)
-		cssRedirects = maps.Clone(redirects)
-		baseURI = pageData.BaseURI
-		media = pageData.media
+		document = pageData
+		sources = cssSources{redirects: maps.Clone(redirects), responses: maps.Clone(responses)}
 		result.bytes = transferred
 		if complete && len(inFlight) == 0 && !noStore && !doc.response.FromServiceWorker &&
 			pageData.loader == doc.loader && pageData.URL == doc.response.URL && samePage(targetURL, doc.response.URL) {
@@ -421,10 +433,11 @@ func renderPage(ctx context.Context, targetURL, userAgent string, program, reloa
 	result.route = "chrome"
 	result.renderTime = time.Since(start)
 	start = time.Now()
-	result.css, err = fetchStylesheets(cdp.WithExecutor(ctx, chromedp.FromContext(ctx).Target), snapshot, media)
+	cssCtx := cdp.WithExecutor(ctx, chromedp.FromContext(ctx).Target)
+	result.css, err = fetchStylesheets(cssCtx, snapshot, document.owners)
 	var importErr error
 	if len(snapshot) > 0 {
-		result.css, importErr = inlineImports(snapshot, result.css, baseURI, cssRedirects)
+		result.css, importErr = inlineImports(cssCtx, snapshot, result.css, document, sources)
 		if importErr != nil {
 			slog.Warn("stylesheet import incomplete", "error", importErr)
 		}
@@ -450,8 +463,8 @@ func hideWebDriver() chromedp.Action {
 	})
 }
 
-// 同時実行数を制限し、完了順にかかわらず CSS の適用順を維持する。
-func fetchStylesheets(ctx context.Context, sheets []*css.StyleSheetHeader, media map[cdp.BackendNodeID]string) ([]stylesheet, error) {
+// 同時実行数を制限し、完了順にかかわらず入力のヘッダーと同じ順で返す。
+func fetchStylesheets(ctx context.Context, sheets []*css.StyleSheetHeader, owners map[cdp.BackendNodeID]stylesheetOwner) ([]stylesheet, error) {
 	texts := make([]stylesheet, len(sheets))
 	if len(sheets) == 0 {
 		return texts, nil
@@ -464,7 +477,7 @@ func fetchStylesheets(ctx context.Context, sheets []*css.StyleSheetHeader, media
 		wg.Go(func() {
 			for i := range jobs {
 				texts[i].text, errs[i] = css.GetStyleSheetText(sheets[i].StyleSheetID).Do(ctx)
-				texts[i].media = media[sheets[i].OwnerNode]
+				texts[i].media = owners[sheets[i].OwnerNode].media
 			}
 		})
 	}
